@@ -116,9 +116,6 @@ function samplesOf(rgba: Uint8Array, ct: number): Uint8Array {
   return out;
 }
 
-/**
- * Spatial co-occurrence greedy TSP + 2-opt local refinement for palette ordering.
- */
 function buildCooccurrenceOrder(
   rgba: Uint8Array,
   width: number,
@@ -265,7 +262,6 @@ export function buildForms(rgba: Uint8Array, width: number, height: number, info
     });
     forms.push(makePaletteForm(rgba, byCount, 'ct3-count'));
 
-    // For greyscale images with many shades (>= 64), ct0 dominates ct3; skip extra palette permutations
     if (!(info.grey && cols.length >= 64)) {
       const byLum = cols.slice().sort((x, y) => {
         const ta = x.a === 255 ? 1 : 0;
@@ -276,21 +272,13 @@ export function buildForms(rgba: Uint8Array, width: number, height: number, info
         const ly = 299 * y.r + 587 * y.g + 114 * y.b;
         return lx - ly || x.word - y.word;
       });
-      const byScan = cols.slice().sort((x, y) => {
-        const ta = x.a === 255 ? 1 : 0;
-        const tb = y.a === 255 ? 1 : 0;
-        if (ta !== tb) return ta - tb;
-        return x.firstPos - y.firstPos;
-      });
       const byTsp = buildCooccurrenceOrder(rgba, width, height, cols);
 
       forms.push(makePaletteForm(rgba, byTsp, 'ct3-tsp'));
       forms.push(makePaletteForm(rgba, byLum, 'ct3-lum'));
-      forms.push(makePaletteForm(rgba, byScan, 'ct3-scan'));
     }
   }
 
-  // Only build fallback native channel form when not a non-grey <=256-color palette image
   if (info.colours === null || info.grey) {
     let ct: number;
     let trns: Uint8Array | null = null;
@@ -326,9 +314,6 @@ function buildNLogN(maxN: number): Float64Array {
   return t;
 }
 
-/**
- * Precompute all 5 filtered scanline arrays (including filter prefix byte) once per form.
- */
 function precomputeRawMatrices(samples: Uint8Array, width: number, height: number, bpp: number): Uint8Array[] {
   const stride = width * bpp;
   const rowLen = stride + 1;
@@ -405,8 +390,10 @@ function solveFilterViterbi(emit: Float64Array, height: number, switchPenalty: n
   return choices;
 }
 
+const STRIP_ZLIB_OPTS = { level: 3, memLevel: 8 };
+
 /**
- * Strip-level zlib contextual filter selector with hysteresis + boundary snap refinement.
+ * Fast strip-level zlib contextual filter selector with boundary snapping around filter transitions.
  */
 function stripBrute(
   mats: Uint8Array[],
@@ -433,7 +420,7 @@ function stripBrute(
       const len =
         deflateSync(
           mats[t].subarray(off0, off1),
-          before.length === 0 ? { level: 5, memLevel: 9 } : { level: 5, memLevel: 9, dictionary: before },
+          before.length === 0 ? STRIP_ZLIB_OPTS : { ...STRIP_ZLIB_OPTS, dictionary: before },
         ).length + (prevT !== -1 && t !== prevT ? switchPen : 0);
       if (len < bestC) {
         bestC = len;
@@ -447,7 +434,6 @@ function stripBrute(
 
   if (!refineBoundaries) return raw;
 
-  // Snap filter transition boundaries by testing 4-row shifts around transitions
   const rowChoices = new Uint8Array(height);
   for (let s = 0; s < numS; s++) {
     const y0 = s * stripRows;
@@ -455,7 +441,7 @@ function stripBrute(
     rowChoices.fill(stripFilters[s], y0, y1);
   }
 
-  const snapStep = Math.max(4, stripRows >>> 2);
+  const snapStep = Math.max(3, stripRows >>> 2);
   for (let s = 1; s < numS; s++) {
     const fL = stripFilters[s - 1];
     const fR = stripFilters[s];
@@ -469,14 +455,14 @@ function stripBrute(
     let bestCut = boundary;
     let bestLen = Infinity;
     const trialBuf = new Uint8Array((winEnd - winStart) * rowLen);
-    for (let cut = boundary - snapStep * 2; cut <= boundary + snapStep * 2; cut += snapStep) {
+    for (let cut = boundary - snapStep; cut <= boundary + snapStep; cut += snapStep) {
       if (cut <= winStart || cut >= winEnd) continue;
       const cutOff = (cut - winStart) * rowLen;
       trialBuf.set(mats[fL].subarray(offStart, offStart + cutOff), 0);
       trialBuf.set(mats[fR].subarray(offStart + cutOff, winEnd * rowLen), cutOff);
       const len = deflateSync(
         trialBuf,
-        before.length === 0 ? { level: 5, memLevel: 9 } : { level: 5, memLevel: 9, dictionary: before },
+        before.length === 0 ? STRIP_ZLIB_OPTS : { ...STRIP_ZLIB_OPTS, dictionary: before },
       ).length;
       if (len < bestLen) {
         bestLen = len;
@@ -486,18 +472,59 @@ function stripBrute(
     if (bestCut !== boundary) {
       if (bestCut < boundary) rowChoices.fill(fR, bestCut, boundary);
       else rowChoices.fill(fL, boundary, bestCut);
-      raw.set(
-        mats[fL].subarray(offStart, bestCut * rowLen),
-        offStart,
-      );
-      raw.set(
-        mats[fR].subarray(bestCut * rowLen, winEnd * rowLen),
-        bestCut * rowLen,
-      );
+      raw.set(mats[fL].subarray(offStart, bestCut * rowLen), offStart);
+      raw.set(mats[fR].subarray(bestCut * rowLen, winEnd * rowLen), bestCut * rowLen);
     }
   }
 
   return assembleFromRowChoices(mats, rowChoices, height, rowLen);
+}
+
+/**
+ * 2-Pass Global-Histogram Viterbi Filter DP (zero zlib calls, ~25ms).
+ * Pass 1 seeds global residual byte probabilities from a coarse candidate;
+ * Pass 2 minimizes global cross-entropy + RLE/vertical match discount + switch penalty.
+ */
+function globalHistogramViterbi(
+  mats: Uint8Array[],
+  seedRaw: Uint8Array,
+  height: number,
+  stride: number,
+  bpp: number,
+  penalties: number[],
+): Array<{ name: string; raw: Uint8Array }> {
+  const rowLen = stride + 1;
+  const freq = new Int32Array(256);
+  for (let y = 0; y < height; y++) {
+    const off = y * rowLen + 1;
+    for (let i = 0; i < stride; i++) freq[seedRaw[off + i]]++;
+  }
+  const bitCost = new Float64Array(256);
+  const logTot = Math.log2(height * stride + 256);
+  for (let b = 0; b < 256; b++) bitCost[b] = logTot - Math.log2(freq[b] + 1);
+
+  const emit = new Float64Array(height * 5);
+  for (let y = 0; y < height; y++) {
+    const off = y * rowLen + 1;
+    const prevOff = (y - 1) * rowLen + 1;
+    for (let f = 0; f < 5; f++) {
+      const m = mats[f];
+      let bits = bitCost[f];
+      for (let i = 0; i < stride; i++) {
+        const v = m[off + i];
+        if (i >= 1 && m[off + i - 1] === v) bits += 1.0;
+        else if (i >= bpp && m[off + i - bpp] === v) bits += 1.25;
+        else if (y > 0 && m[prevOff + i] === v) bits += 1.4;
+        else bits += bitCost[v];
+      }
+      emit[y * 5 + f] = bits;
+    }
+  }
+
+  return penalties.map((pen) => ({
+    name: `ghv${pen}`,
+    raw: assembleFromRowChoices(mats, solveFilterViterbi(emit, height, pen), height, rowLen),
+  }));
 }
 
 function generateVariants(
@@ -505,85 +532,68 @@ function generateVariants(
   width: number,
   height: number,
   bpp: number,
-  mode: 'ct3-primary' | 'ct3-secondary' | 'channels' | 'channels-fallback',
+  mode: 'ct3-primary' | 'ct3-secondary' | 'channels',
 ): Array<{ name: string; raw: Uint8Array; isStrip: boolean }> {
   const stride = width * bpp;
   const rowLen = stride + 1;
   const out: Array<{ name: string; raw: Uint8Array; isStrip: boolean }> = [];
 
-  if (mode === 'channels-fallback') {
-    out.push({ name: '0', raw: mats[0], isStrip: false });
-    out.push({ name: 's24', raw: stripBrute(mats, height, rowLen, 24, 32, false), isStrip: true });
-    return out;
-  }
-
   for (let f = 0; f < 5; f++) {
     out.push({ name: String(f), raw: mats[f], isStrip: false });
   }
 
-  // Row entropy emissions
-  const emitEnt = new Float64Array(height * 5);
-  const counts = new Int32Array(256);
-  const nLogN = buildNLogN(stride);
-  const rowLog = stride * Math.log2(stride);
-  for (let y = 0; y < height; y++) {
-    const off = y * rowLen + 1;
-    for (let f = 0; f < 5; f++) {
-      counts.fill(0);
-      const m = mats[f];
-      for (let i = 0; i < stride; i++) counts[m[off + i]]++;
-      let sum = 0;
-      for (let b = 0; b < 256; b++) if (counts[b] > 0) sum += nLogN[counts[b]];
-      emitEnt[y * 5 + f] = rowLog - sum;
+  if (mode !== 'channels') {
+    const emitEnt = new Float64Array(height * 5);
+    const counts = new Int32Array(256);
+    const nLogN = buildNLogN(stride);
+    const rowLog = stride * Math.log2(stride);
+    for (let y = 0; y < height; y++) {
+      const off = y * rowLen + 1;
+      for (let f = 0; f < 5; f++) {
+        counts.fill(0);
+        const m = mats[f];
+        for (let i = 0; i < stride; i++) counts[m[off + i]]++;
+        let sum = 0;
+        for (let b = 0; b < 256; b++) if (counts[b] > 0) sum += nLogN[counts[b]];
+        emitEnt[y * 5 + f] = rowLog - sum;
+      }
     }
-  }
-  out.push({ name: 'ent0', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitEnt, height, 0), height, rowLen), isStrip: false });
-  out.push({ name: 'ent96', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitEnt, height, 96), height, rowLen), isStrip: false });
+    out.push({ name: 'ent0', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitEnt, height, 0), height, rowLen), isStrip: false });
+    const ent96Raw = assembleFromRowChoices(mats, solveFilterViterbi(emitEnt, height, 96), height, rowLen);
+    out.push({ name: 'ent96', raw: ent96Raw, isStrip: false });
 
-  if (mode === 'ct3-secondary') {
-    return out;
-  }
+    if (mode === 'ct3-secondary') return out;
 
-  if (mode === 'ct3-primary') {
     out.push({ name: 'ent24', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitEnt, height, 24), height, rowLen), isStrip: false });
+    out.push({ name: 's24p24', raw: stripBrute(mats, height, rowLen, 24, 24, true), isStrip: true });
     return out;
   }
 
-  // Full channel mode (ct 0, 2, 4, 6): minsum, pairs, stripBrute + boundary snap
   const emitSum = new Float64Array(height * 5);
-  const emitPairs = new Float64Array(height * 5);
-  const seen = new Uint32Array(65536);
-  let stamp = 0;
   for (let y = 0; y < height; y++) {
     const off = y * rowLen + 1;
     for (let f = 0; f < 5; f++) {
       const m = mats[f];
       let s = 0;
-      let pCnt = 0;
-      stamp++;
       for (let i = 0; i < stride; i++) {
         const v = m[off + i];
         s += v < 128 ? v : 256 - v;
-        if (i > 0) {
-          const pair = (m[off + i - 1] << 8) | v;
-          if (seen[pair] !== stamp) {
-            seen[pair] = stamp;
-            pCnt++;
-          }
-        }
       }
       emitSum[y * 5 + f] = s;
-      emitPairs[y * 5 + f] = pCnt;
     }
   }
   out.push({ name: 'sum0', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitSum, height, 0), height, rowLen), isStrip: false });
-  out.push({ name: 'pair24', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitPairs, height, 24), height, rowLen), isStrip: false });
 
-  // Strip-level contextual zlib brute-force + boundary snapping
-  out.push({ name: 's24p32', raw: stripBrute(mats, height, rowLen, 24, 32, true), isStrip: true });
-  if (bpp === 1) {
-    out.push({ name: 's16p24', raw: stripBrute(mats, height, rowLen, 16, 24, true), isStrip: true });
-    out.push({ name: 's8p16', raw: stripBrute(mats, height, rowLen, 8, 16, false), isStrip: true });
+  // Fast level-3 strip contextual brute-force (12 rows on <=3MB, 24 rows on >3MB)
+  const stripRaw =
+    height * stride <= 3000000
+      ? stripBrute(mats, height, rowLen, 12, 20, true)
+      : stripBrute(mats, height, rowLen, 24, 28, true);
+  out.push({ name: height * stride <= 3000000 ? 's12p20' : 's24p28', raw: stripRaw, isStrip: true });
+
+  // 2-Pass Global-Histogram Viterbi Filter DP seeded from stripRaw
+  for (const g of globalHistogramViterbi(mats, stripRaw, height, stride, bpp, [48])) {
+    out.push({ name: g.name, raw: g.raw, isStrip: false });
   }
 
   return out;
@@ -598,7 +608,7 @@ export interface ScreenedCandidate {
   bestTotalBytes: number;
 }
 
-const FAST_OPTS = { level: 4, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+const FAST_OPTS = { level: 3, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 
 function rawDigest(raw: Uint8Array): number {
@@ -630,7 +640,7 @@ export function screenCandidates(
     const mats = precomputeRawMatrices(form.samples, width, height, form.bpp);
     let mode: 'ct3-primary' | 'ct3-secondary' | 'channels';
     if (form.colourType === 3) {
-      mode = form.label === 'ct3-count' || form.label === 'ct3-tsp' ? 'ct3-primary' : 'ct3-secondary';
+      mode = form.label === 'ct3-count' ? 'ct3-primary' : 'ct3-secondary';
     } else {
       mode = 'channels';
     }
@@ -645,38 +655,40 @@ export function screenCandidates(
       if (seenHash.has(sig)) continue;
       seenHash.add(sig);
 
-      // Screen ct3 directly at level 6 (tiny 922KB stream, fast & avoids level-4 ranking traps on flat UI)
       const z = deflateSync(v.raw, form.colourType === 3 ? SCREEN_OPTS : FAST_OPTS);
       formEntries.push({
         form,
         filterName: v.name,
         isStrip: v.isStrip,
-        raw: v.raw,
+        raw: v.raw.slice(), // detach winning slice from 5-matrix buffer so unused mats GC immediately
         fastTotal: z.length + form.chunkOverhead,
       });
     }
 
     formEntries.sort((a, b) => a.fastTotal - b.fastTotal);
     let keptStrip = false;
+    let keptF0 = false;
     for (let i = 0; i < formEntries.length; i++) {
       const e = formEntries[i];
-      if (i < 3 || (e.isStrip && !keptStrip)) {
+      if (i < 3 || (e.isStrip && !keptStrip) || (form.bpp === 1 && e.filterName === '0' && !keptF0)) {
         prePool.push(e);
         if (e.isStrip) keptStrip = true;
+        if (e.filterName === '0') keptF0 = true;
       }
     }
   }
 
   prePool.sort((a, b) => a.fastTotal - b.fastTotal);
 
-  // Promote top 5 + best strip candidate to level-6 accurate screening
   const promoted: typeof prePool = [];
   let hasStrip = false;
+  let hasCt0F0 = false;
   for (let i = 0; i < prePool.length; i++) {
     const e = prePool[i];
-    if (promoted.length < 5 || (e.isStrip && !hasStrip)) {
+    if (promoted.length < 3 || (e.isStrip && !hasStrip) || (e.form.colourType === 0 && e.filterName === '0' && !hasCt0F0)) {
       promoted.push(e);
       if (e.isStrip) hasStrip = true;
+      if (e.form.colourType === 0 && e.filterName === '0') hasCt0F0 = true;
     }
   }
 
@@ -696,5 +708,13 @@ export function screenCandidates(
   }
 
   pool.sort((a, b) => a.bestTotalBytes - b.bestTotalBytes);
+  // Count-ordered palette indices cluster small codes near 0, giving Zopfli +50..120B over scan/tsp ties
+  if (pool.length > 1 && pool[0].form.colourType === 3 && pool[0].form.label !== 'ct3-count') {
+    const cntIdx = pool.findIndex((c) => c.form.label === 'ct3-count');
+    if (cntIdx > 0 && pool[cntIdx].bestTotalBytes <= Math.floor(pool[0].bestTotalBytes * 1.012)) {
+      const [cntCand] = pool.splice(cntIdx, 1);
+      pool.unshift(cntCand);
+    }
+  }
   return pool;
 }

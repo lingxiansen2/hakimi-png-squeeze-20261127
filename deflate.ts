@@ -95,7 +95,6 @@ function buildCanonicalCodes(lengths: Uint8Array, n: number): Uint16Array {
 const FIXED_LIT_CODES = buildCanonicalCodes(FIXED_LIT_LENS, 288);
 const FIXED_DIST_CODES = buildCanonicalCodes(FIXED_DIST_LENS, 32);
 
-/** Exact optimal length-limited Huffman code lengths via Package-Merge. */
 export function huffmanLengths(freqs: Int32Array | Float64Array, n: number, maxBits: number): Uint8Array {
   const lens = new Uint8Array(n);
   const active: number[] = [];
@@ -525,178 +524,78 @@ function computeRle(raw: Uint8Array): Uint16Array {
   return rle;
 }
 
-// Reusable module-level BT3 structures (zero per-call allocation)
-const BT_HEAD_SIZE = 1 << 20;
-const btHead = new Int32Array(BT_HEAD_SIZE);
-const btSon = new Int32Array(2 * 65536);
-
-/**
- * Binary-Tree (BT3) full-32K-window match finder + scanline-stride probes.
- * Builds Pareto-optimal (len, dist) matches in a single O(N * depth) pass over `raw`.
- */
-function findAllMatchesBT3(
-  raw: Uint8Array,
-  rle: Uint16Array,
-  maxDepth: number,
-  rowLen: number,
-  bpp: number,
-): { matchStart: Int32Array; mLen: Uint16Array; mDist: Uint16Array; mCount: number } {
+function computeStepRle(raw: Uint8Array, step: number): Uint16Array {
   const n = raw.length;
-  btHead.fill(-1);
-
-  const matchStart = new Int32Array(n + 1);
-  let mCap = Math.max(1024, n * 2);
-  let mLen = new Uint16Array(mCap);
-  let mDist = new Uint16Array(mCap);
-  let mCount = 0;
-
-  const ensureMatchCap = (need: number): void => {
-    if (mCount + need <= mCap) return;
-    while (mCount + need > mCap) mCap *= 2;
-    const nl = new Uint16Array(mCap);
-    nl.set(mLen.subarray(0, mCount));
-    mLen = nl;
-    const nd = new Uint16Array(mCap);
-    nd.set(mDist.subarray(0, mCount));
-    mDist = nd;
-  };
-
-  // Deduplicated image-aligned probe distances
-  const probeDists: number[] = [];
-  if (rowLen > 0 && bpp > 0) {
-    const rawProbes = [bpp, bpp * 2, rowLen - bpp, rowLen, rowLen + bpp, rowLen * 2];
-    for (let i = 0; i < rawProbes.length; i++) {
-      const d = rawProbes[i];
-      if (d > 4 && d <= 32768 && !probeDists.includes(d)) probeDists.push(d);
-    }
-    probeDists.sort((a, b) => a - b);
-  }
-
-  for (let p = 0; p < n; p++) {
-    matchStart[p] = mCount;
-    const maxLen = Math.min(258, n - p);
-    if (maxLen < 3) continue;
-
-    const rl = rle[p];
-    const inLongRle = rl >= maxLen && p > 0 && raw[p - 1] === raw[p];
-    if (inLongRle) {
-      ensureMatchCap(1);
-      mLen[mCount] = maxLen;
-      mDist[mCount++] = 1;
-      if ((p & 127) !== 0) continue;
-    }
-
-    let bestLen = inLongRle ? maxLen : 2;
-    if (!inLongRle && rl >= 3 && p > 0 && raw[p - 1] === raw[p]) {
-      const l = Math.min(rl, maxLen);
-      ensureMatchCap(1);
-      mLen[mCount] = l;
-      mDist[mCount++] = 1;
-      bestLen = l;
-    }
-
-    const b0 = raw[p];
-    const b1 = raw[p + 1];
-    const b2 = raw[p + 2];
-
-    if (!inLongRle) {
-      // Quick period 2..4 probes for RGB/RGBA solid fills
-      for (let pd = 2; pd <= 4; pd++) {
-        if (p >= pd && raw[p - pd] === b0 && raw[p - pd + 1] === b1 && raw[p - pd + 2] === b2) {
-          if (bestLen < 3 || raw[p - pd + bestLen] === raw[p + bestLen]) {
-            let l = 3;
-            const cur = p - pd;
-            while (l < maxLen && raw[cur + l] === raw[p + l]) l++;
-            if (l > bestLen) {
-              bestLen = l;
-              ensureMatchCap(1);
-              mLen[mCount] = l;
-              mDist[mCount++] = pd;
-              if (bestLen === maxLen) break;
-            }
-          }
-        }
-      }
-    }
-
-    const h = (((b0 << 14) ^ (b1 << 7) ^ b2) * 2654435761 >>> 12) & 0xfffff;
-    let cur = btHead[h];
-    btHead[h] = p;
-
-    const minPos = Math.max(0, p - 32768);
-    let ptr0 = (p & 65535) * 2 + 1;
-    let ptr1 = (p & 65535) * 2;
-    let len0 = 0;
-    let len1 = 0;
-    let depth = 0;
-
-    while (true) {
-      if (cur < minPos || depth++ >= maxDepth) {
-        btSon[ptr0] = -1;
-        btSon[ptr1] = -1;
-        break;
-      }
-      let l = len0 < len1 ? len0 : len1;
-      while (l < maxLen && raw[cur + l] === raw[p + l]) l++;
-      if (l >= 3 && l > bestLen) {
-        bestLen = l;
-        ensureMatchCap(1);
-        mLen[mCount] = l;
-        mDist[mCount++] = p - cur;
-      }
-      if (l === maxLen) {
-        btSon[ptr1] = btSon[(cur & 65535) * 2];
-        btSon[ptr0] = btSon[(cur & 65535) * 2 + 1];
-        break;
-      }
-      if (raw[cur + l] < raw[p + l]) {
-        btSon[ptr1] = cur;
-        ptr1 = (cur & 65535) * 2 + 1;
-        cur = btSon[ptr1];
-        len1 = l;
-      } else {
-        btSon[ptr0] = cur;
-        ptr0 = (cur & 65535) * 2;
-        cur = btSon[ptr0];
-        len0 = l;
-      }
-    }
-
-    // Scanline-aligned fallback probes if BT3 did not saturate maxLen
-    if (bestLen < maxLen && probeDists.length > 0) {
-      for (let pi = 0; pi < probeDists.length; pi++) {
-        const pd = probeDists[pi];
-        if (pd > p) break;
-        const cPos = p - pd;
-        if (raw[cPos] === b0 && raw[cPos + 1] === b1 && raw[cPos + 2] === b2 && raw[cPos + bestLen] === raw[p + bestLen]) {
-          let l = 3;
-          while (l < maxLen && raw[cPos + l] === raw[p + l]) l++;
-          if (l > bestLen) {
-            bestLen = l;
-            ensureMatchCap(1);
-            mLen[mCount] = l;
-            mDist[mCount++] = pd;
-            if (bestLen === maxLen) break;
-          }
-        }
-      }
+  const rle = new Uint16Array(n);
+  if (n <= step) return rle;
+  let run = 0;
+  for (let i = n - 1 - step; i >= 0; i--) {
+    if (raw[i] === raw[i + step]) {
+      run = run < 258 ? run + 1 : 258;
+      rle[i] = run;
+    } else {
+      run = 0;
     }
   }
-  matchStart[n] = mCount;
-  return { matchStart, mLen, mDist, mCount };
+  return rle;
 }
 
-/** Lazy LZ77 parse using precomputed BT3 matches for initial block splitting & frequencies. */
-function lazyFromMatches(
+// Cache-friendly module-level buffers (total ~15 MB, zero per-image GC)
+const CHUNK_CAP = 524288;
+const BT_HEAD_SIZE = 1 << 19; // 2 MB (L3-resident, 8x fewer collisions than 1<<16)
+const btHead = new Int32Array(BT_HEAD_SIZE);
+const btSon = new Int32Array(2 * 32768); // 256 KB (indexed by p & 32767, max dist 32767 -> zero aliasing)
+const lzHead = new Int32Array(1 << 17);
+const lzPrev = new Int32Array(32768);
+
+const chunkMatchStart = new Int32Array(CHUNK_CAP + 1);
+let chunkMCap = CHUNK_CAP * 4;
+let chunkMLen = new Uint16Array(chunkMCap);
+let chunkMDist = new Uint16Array(chunkMCap);
+
+const chunkDpCost = new Float64Array(CHUNK_CAP + 1);
+const chunkBackLen = new Uint16Array(CHUNK_CAP + 1);
+const chunkBackDist = new Uint16Array(CHUNK_CAP + 1);
+const chunkTmpSyms = new Uint16Array(CHUNK_CAP);
+const chunkTmpDists = new Uint16Array(CHUNK_CAP);
+
+function ensureChunkMatchCap(need: number): void {
+  if (need <= chunkMCap) return;
+  while (need > chunkMCap) chunkMCap *= 2;
+  const nl = new Uint16Array(chunkMCap);
+  nl.set(chunkMLen);
+  chunkMLen = nl;
+  const nd = new Uint16Array(chunkMCap);
+  nd.set(chunkMDist);
+  chunkMDist = nd;
+}
+
+/**
+ * Fast initial lazy LZ77 parse over the full stream for initial block splitting.
+ * Uses Math.imul 16-bit hash and RLE/period shortcuts (~25ms on 3.7MB).
+ */
+function fastLazyParse(
   raw: Uint8Array,
-  matchStart: Int32Array,
-  mLen: Uint16Array,
-  mDist: Uint16Array,
+  rle: Uint16Array,
+  rleBpp: Uint16Array | null,
+  bpp: number,
+  maxChain: number,
 ): { syms: Uint16Array; dists: Uint16Array; bytePos: Int32Array; count: number } {
   const n = raw.length;
   const syms = new Uint16Array(n);
   const dists = new Uint16Array(n);
   const bytePos = new Int32Array(n + 1);
+  lzHead.fill(-1);
+  lzPrev.fill(-1);
+
+  const insertHash = (p: number): void => {
+    if (p + 2 >= n) return;
+    if (p > 0 && raw[p - 1] === raw[p] && rle[p] >= 258 && (p & 127) !== 0) return;
+    if (rleBpp !== null && p >= bpp && rleBpp[p - bpp] >= 258 && (p & 127) !== 0) return;
+    const h = Math.imul((raw[p] << 14) ^ (raw[p + 1] << 7) ^ raw[p + 2], 2654435761) >>> 15;
+    lzPrev[p & 32767] = lzHead[h];
+    lzHead[h] = p;
+  };
 
   let count = 0;
   let i = 0;
@@ -704,10 +603,51 @@ function lazyFromMatches(
   let prevDist = 0;
 
   while (i < n) {
-    const ms = matchStart[i];
-    const me = matchStart[i + 1];
-    const bestLen = me > ms ? mLen[me - 1] : 0;
-    const bestDist = me > ms ? mDist[me - 1] : 0;
+    let bestLen = 0;
+    let bestDist = 0;
+    const maxLen = Math.min(258, n - i);
+
+    if (maxLen >= 3) {
+      const rl = rle[i];
+      const bppMatch = rleBpp !== null && i >= bpp ? Math.min(maxLen, rleBpp[i - bpp]) : 0;
+      if (rl >= maxLen && i > 0 && raw[i - 1] === raw[i]) {
+        bestLen = maxLen;
+        bestDist = 1;
+      } else if (bppMatch >= maxLen) {
+        bestLen = maxLen;
+        bestDist = bpp;
+      } else {
+        if (rl >= 3 && i > 0 && raw[i - 1] === raw[i]) {
+          bestLen = Math.min(rl, maxLen);
+          bestDist = 1;
+        }
+        if (bppMatch > bestLen && bppMatch >= 3) {
+          bestLen = bppMatch;
+          bestDist = bpp;
+        }
+        const h = Math.imul((raw[i] << 14) ^ (raw[i + 1] << 7) ^ raw[i + 2], 2654435761) >>> 15;
+        let cur = lzHead[h];
+        const minPos = Math.max(0, i - 32767);
+        let steps = 0;
+        const b0 = raw[i];
+        const b1 = raw[i + 1];
+        const b2 = raw[i + 2];
+        while (cur >= minPos && steps < maxChain) {
+          steps++;
+          if (raw[cur + bestLen] === raw[i + bestLen] && raw[cur] === b0 && raw[cur + 1] === b1 && raw[cur + 2] === b2) {
+            let l = 3;
+            while (l < maxLen && raw[cur + l] === raw[i + l]) l++;
+            if (l > bestLen) {
+              bestLen = l;
+              bestDist = i - cur;
+              if (bestLen === maxLen) break;
+            }
+          }
+          cur = lzPrev[cur & 32767];
+        }
+      }
+      insertHash(i);
+    }
 
     if (prevLen >= 3) {
       if (bestLen > prevLen + 1 || (bestLen === prevLen + 1 && bestDist < prevDist)) {
@@ -721,6 +661,8 @@ function lazyFromMatches(
         bytePos[count] = i - 1;
         syms[count] = prevLen;
         dists[count++] = prevDist;
+        const end = Math.min(n - 2, i - 1 + prevLen);
+        for (let k = i + 1; k < end; k++) insertHash(k);
         i = i - 1 + prevLen;
         prevLen = 0;
         prevDist = 0;
@@ -730,7 +672,9 @@ function lazyFromMatches(
         bytePos[count] = i;
         syms[count] = 258;
         dists[count++] = bestDist;
-        i += 258;
+        const nextI = i + 258;
+        for (let k = Math.max(i + 1, nextI - 3); k < Math.min(n - 2, nextI); k++) insertHash(k);
+        i = nextI;
       } else {
         prevLen = bestLen;
         prevDist = bestDist;
@@ -752,10 +696,186 @@ function lazyFromMatches(
   return { syms, dists, bytePos, count };
 }
 
+/**
+ * Populate BT3 matches for chunk [bStart, bEnd) into preallocated module-level chunk arrays,
+ * maintaining btHead/btSon seamlessly across chunk boundaries.
+ */
+function findChunkMatchesBT3(
+  raw: Uint8Array,
+  rle: Uint16Array,
+  rleBpp: Uint16Array | null,
+  bpp: number,
+  bStart: number,
+  bEnd: number,
+  maxDepth: number,
+  probeDists: number[],
+): number {
+  const B = bEnd - bStart;
+  const n = raw.length;
+  let mCount = 0;
+
+  for (let rel = 0; rel < B; rel++) {
+    chunkMatchStart[rel] = mCount;
+    const p = bStart + rel;
+    const maxLen = Math.min(258, B - rel);
+    if (maxLen < 3) continue;
+
+    const rl = rle[p];
+    const inLongRle1 = rl >= maxLen && p > 0 && raw[p - 1] === raw[p];
+    if (inLongRle1) {
+      ensureChunkMatchCap(mCount + 1);
+      chunkMLen[mCount] = maxLen;
+      chunkMDist[mCount++] = 1;
+      if ((p & 127) !== 0) continue;
+    }
+
+    const bppLen = rleBpp !== null && p >= bpp ? Math.min(maxLen, rleBpp[p - bpp]) : 0;
+    const inLongRleBpp = !inLongRle1 && bppLen >= maxLen;
+    if (inLongRleBpp) {
+      let bestPd = bpp;
+      const b0 = raw[p];
+      const b1 = raw[p + 1];
+      const b2 = raw[p + 2];
+      for (let pd = 2; pd < bpp; pd++) {
+        if (p >= pd && raw[p - pd] === b0 && raw[p - pd + 1] === b1 && raw[p - pd + 2] === b2 && raw[p - pd + maxLen - 1] === raw[p + maxLen - 1]) {
+          let l = 3;
+          const cur = p - pd;
+          while (l < maxLen && raw[cur + l] === raw[p + l]) l++;
+          if (l === maxLen) {
+            bestPd = pd;
+            break;
+          }
+        }
+      }
+      ensureChunkMatchCap(mCount + 1);
+      chunkMLen[mCount] = maxLen;
+      chunkMDist[mCount++] = bestPd;
+      if ((p & 127) !== 0) continue;
+    }
+
+    const inLongPeriodic = inLongRle1 || inLongRleBpp;
+    let bestLen = inLongPeriodic ? maxLen : 2;
+    if (!inLongPeriodic && rl >= 3 && p > 0 && raw[p - 1] === raw[p]) {
+      const l = Math.min(rl, maxLen);
+      ensureChunkMatchCap(mCount + 1);
+      chunkMLen[mCount] = l;
+      chunkMDist[mCount++] = 1;
+      bestLen = l;
+    }
+
+    if (p + 2 >= n) continue;
+    const b0 = raw[p];
+    const b1 = raw[p + 1];
+    const b2 = raw[p + 2];
+
+    if (!inLongPeriodic) {
+      for (let pd = 2; pd <= 4; pd++) {
+        if (pd === bpp && bppLen >= 3) {
+          if (bppLen > bestLen) {
+            bestLen = bppLen;
+            ensureChunkMatchCap(mCount + 1);
+            chunkMLen[mCount] = bppLen;
+            chunkMDist[mCount++] = bpp;
+            if (bestLen === maxLen) break;
+          }
+          continue;
+        }
+        if (p >= pd && raw[p - pd] === b0 && raw[p - pd + 1] === b1 && raw[p - pd + 2] === b2) {
+          if (bestLen < 3 || raw[p - pd + bestLen] === raw[p + bestLen]) {
+            let l = 3;
+            const cur = p - pd;
+            while (l < maxLen && raw[cur + l] === raw[p + l]) l++;
+            if (l > bestLen) {
+              bestLen = l;
+              ensureChunkMatchCap(mCount + 1);
+              chunkMLen[mCount] = l;
+              chunkMDist[mCount++] = pd;
+              if (bestLen === maxLen) break;
+            }
+          }
+        }
+      }
+    }
+
+    const h = Math.imul((b0 << 14) ^ (b1 << 7) ^ b2, 2654435761) >>> 13;
+    let cur = btHead[h];
+    btHead[h] = p;
+
+    // Max dist 32767 guarantees p & 32767 !== cur & 32767 (zero aliasing)
+    const minPos = Math.max(0, p - 32767);
+    const treeMax = Math.min(258, n - p);
+    let ptr0 = (p & 32767) * 2 + 1;
+    let ptr1 = (p & 32767) * 2;
+    let len0 = 0;
+    let len1 = 0;
+    let depth = 0;
+    const effDepth = bestLen === maxLen ? 4 : maxDepth;
+
+    while (true) {
+      if (cur < minPos || depth++ >= effDepth) {
+        btSon[ptr0] = -1;
+        btSon[ptr1] = -1;
+        break;
+      }
+      let l = len0 < len1 ? len0 : len1;
+      while (l < treeMax && raw[cur + l] === raw[p + l]) l++;
+      const emitL = l < maxLen ? l : maxLen;
+      if (emitL >= 3 && emitL > bestLen) {
+        bestLen = emitL;
+        ensureChunkMatchCap(mCount + 1);
+        chunkMLen[mCount] = emitL;
+        chunkMDist[mCount++] = p - cur;
+      }
+      if (l === treeMax) {
+        if (treeMax === 258) {
+          btSon[ptr1] = btSon[(cur & 32767) * 2];
+          btSon[ptr0] = btSon[(cur & 32767) * 2 + 1];
+        } else {
+          btSon[ptr0] = -1;
+          btSon[ptr1] = -1;
+        }
+        break;
+      }
+      if (raw[cur + l] < raw[p + l]) {
+        btSon[ptr1] = cur;
+        ptr1 = (cur & 32767) * 2 + 1;
+        cur = btSon[ptr1];
+        len1 = l;
+      } else {
+        btSon[ptr0] = cur;
+        ptr0 = (cur & 32767) * 2;
+        cur = btSon[ptr0];
+        len0 = l;
+      }
+    }
+
+    if (bestLen < maxLen && probeDists.length > 0) {
+      for (let pi = 0; pi < probeDists.length; pi++) {
+        const pd = probeDists[pi];
+        if (pd > p) break;
+        const cPos = p - pd;
+        if (raw[cPos] === b0 && raw[cPos + 1] === b1 && raw[cPos + 2] === b2 && raw[cPos + bestLen] === raw[p + bestLen]) {
+          let l = 3;
+          while (l < maxLen && raw[cPos + l] === raw[p + l]) l++;
+          if (l > bestLen) {
+            bestLen = l;
+            ensureChunkMatchCap(mCount + 1);
+            chunkMLen[mCount] = l;
+            chunkMDist[mCount++] = pd;
+            if (bestLen === maxLen) break;
+          }
+        }
+      }
+    }
+  }
+  chunkMatchStart[B] = mCount;
+  return mCount;
+}
+
 const tmpLitF = new Int32Array(286);
 const tmpDistF = new Int32Array(30);
 
-function estimateSymbolRangeBits(
+function exactSymbolRangeBits(
   syms: Uint16Array,
   dists: Uint16Array,
   start: number,
@@ -792,26 +912,26 @@ function findBlockSplits(
 
   const evalSplit = (l: number, r: number): { at: number; gain: number } => {
     if (r - l < 512) return { at: -1, gain: 0 };
-    const full = estimateSymbolRangeBits(syms, dists, l, r);
-    const numProbes = r - l > 100000 ? 9 : 17;
+    const full = exactSymbolRangeBits(syms, dists, l, r);
+    const numProbes = r - l > 60000 ? 7 : 9;
     let bestAt = -1;
     let bestCost = full;
     for (let k = 1; k < numProbes; k++) {
       const m = l + Math.floor(((r - l) * k) / numProbes);
       if (m - l < 128 || r - m < 128) continue;
-      const c = estimateSymbolRangeBits(syms, dists, l, m) + estimateSymbolRangeBits(syms, dists, m, r);
+      const c = exactSymbolRangeBits(syms, dists, l, m) + exactSymbolRangeBits(syms, dists, m, r);
       if (c < bestCost) {
         bestCost = c;
         bestAt = m;
       }
     }
     if (bestAt < 0) return { at: -1, gain: 0 };
-    const minStep = r - l > 100000 ? 64 : 16;
+    const minStep = r - l > 60000 ? 256 : 64;
     let step = Math.max(minStep, Math.floor((r - l) / (numProbes * 2)));
     while (step >= minStep) {
       for (const cand of [bestAt - step, bestAt + step]) {
         if (cand - l < 128 || r - cand < 128) continue;
-        const c = estimateSymbolRangeBits(syms, dists, l, cand) + estimateSymbolRangeBits(syms, dists, cand, r);
+        const c = exactSymbolRangeBits(syms, dists, l, cand) + exactSymbolRangeBits(syms, dists, cand, r);
         if (c < bestCost) {
           bestCost = c;
           bestAt = cand;
@@ -823,39 +943,37 @@ function findBlockSplits(
     return gain > 48 ? { at: bestAt, gain } : { at: -1, gain: 0 };
   };
 
+  // Cache interval split evaluations so untouched segments are never re-probed
+  const cache: Array<{ at: number; gain: number }> = [evalSplit(0, count)];
+
   while (splits.length - 1 < maxBlocks) {
     let bestGain = 0;
-    let bestInsert = -1;
+    let bestIdx = -1;
     let bestPos = -1;
-    for (let i = 0; i < splits.length - 1; i++) {
-      const res = evalSplit(splits[i], splits[i + 1]);
-      if (res.gain > bestGain) {
-        bestGain = res.gain;
-        bestInsert = i + 1;
-        bestPos = res.at;
+    for (let i = 0; i < cache.length; i++) {
+      if (cache[i].gain > bestGain) {
+        bestGain = cache[i].gain;
+        bestIdx = i;
+        bestPos = cache[i].at;
       }
     }
     if (bestPos < 0) break;
-    splits.splice(bestInsert, 0, bestPos);
+    const l = splits[bestIdx];
+    const r = splits[bestIdx + 1];
+    splits.splice(bestIdx + 1, 0, bestPos);
+    cache.splice(bestIdx, 1, evalSplit(l, bestPos), evalSplit(bestPos, r));
   }
   return splits;
 }
 
 const BUCKET_LENS = Uint16Array.of(
-  12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 38, 42, 46, 50, 58, 66, 74, 82, 98, 114, 130, 146, 162, 194, 226, 256, 257, 258,
+  10, 12, 14, 16, 20, 26, 34, 44, 58, 76, 102, 134, 178, 226, 257, 258,
 );
 
-/**
- * Run iterative Viterbi DP optimization on block [bStart, bEnd) using precomputed global BT3 matches.
- * Supports arbitrary seed frequencies & deterministic xorshift32 tie-break jitter for dual-basin search.
- */
-function optimizeBlockWithSeed(
+function optimizeChunkWithSeed(
   raw: Uint8Array,
   bStart: number,
   bEnd: number,
-  matchStart: Int32Array,
-  mLen: Uint16Array,
-  mDist: Uint16Array,
   initLitFreqs: Int32Array | null,
   initDistFreqs: Int32Array | null,
   iterations: number,
@@ -870,9 +988,6 @@ function optimizeBlockWithSeed(
   bits: number;
 } {
   const B = bEnd - bStart;
-  const dpCost = new Float64Array(B + 1);
-  const backLen = new Uint16Array(B + 1);
-  const backDist = new Uint16Array(B + 1);
   const litCost = new Float64Array(286);
   const distCost = new Float64Array(30);
   const lenCostArr = new Float64Array(259);
@@ -894,12 +1009,8 @@ function optimizeBlockWithSeed(
   let stableRounds = 0;
   let rngState = jitterSeed >>> 0;
 
-  const tmpSyms = new Uint16Array(B);
-  const tmpDists = new Uint16Array(B);
-
   for (let iter = 0; iter < iterations; iter++) {
     if (iter === 0 && initLitFreqs === null) {
-      // Seed 2: Fixed Huffman start
       for (let i = 0; i < 286; i++) litCost[i] = FIXED_LIT_LENS[i] || 9;
       for (let i = 0; i < 30; i++) distCost[i] = 5;
     } else {
@@ -907,8 +1018,8 @@ function optimizeBlockWithSeed(
         for (let i = 0; i < 286; i++) smoothedLit[i] = curLitFreqs[i];
         for (let i = 0; i < 30; i++) smoothedDist[i] = curDistFreqs[i];
       } else {
-        for (let i = 0; i < 286; i++) smoothedLit[i] = 0.2 * smoothedLit[i] + 0.8 * curLitFreqs[i];
-        for (let i = 0; i < 30; i++) smoothedDist[i] = 0.2 * smoothedDist[i] + 0.8 * curDistFreqs[i];
+        for (let i = 0; i < 286; i++) smoothedLit[i] = 0.15 * smoothedLit[i] + 0.85 * curLitFreqs[i];
+        for (let i = 0; i < 30; i++) smoothedDist[i] = 0.15 * smoothedDist[i] + 0.85 * curDistFreqs[i];
       }
 
       const useExactHuffman = iter >= iterations - 2 && iterations >= 3;
@@ -945,7 +1056,6 @@ function optimizeBlockWithSeed(
       }
     }
 
-    // Optional deterministic xorshift32 perturbation on early rounds of basin 2
     if (rngState !== 0 && iter < 2) {
       for (let i = 0; i < 286; i++) {
         rngState ^= rngState << 13;
@@ -959,84 +1069,80 @@ function optimizeBlockWithSeed(
       lenCostArr[l] = litCost[LEN_TO_SYM[l]] + LEN_TO_EBITS[l];
     }
 
-    dpCost.fill(1e30);
-    dpCost[0] = 0;
+    chunkDpCost.fill(1e30, 0, B + 1);
+    chunkDpCost[0] = 0;
 
     for (let rel = 0; rel < B; rel++) {
-      const p = bStart + rel;
-      const base = dpCost[rel];
-      const cLit = base + litCost[raw[p]];
-      if (cLit < dpCost[rel + 1]) {
-        dpCost[rel + 1] = cLit;
-        backLen[rel + 1] = 1;
-        backDist[rel + 1] = 0;
+      const base = chunkDpCost[rel];
+      const cLit = base + litCost[raw[bStart + rel]];
+      if (cLit < chunkDpCost[rel + 1]) {
+        chunkDpCost[rel + 1] = cLit;
+        chunkBackLen[rel + 1] = 1;
+        chunkBackDist[rel + 1] = 0;
       }
 
-      const ms = matchStart[p];
-      const me = matchStart[p + 1];
+      const ms = chunkMatchStart[rel];
+      const me = chunkMatchStart[rel + 1];
       if (ms === me) continue;
 
-      const rem = B - rel;
       const lastM = me - 1;
-      const lastLen = Math.min(mLen[lastM], rem);
-      const lastDist = mDist[lastM];
+      const lastLen = chunkMLen[lastM];
+      const lastDist = chunkMDist[lastM];
 
-      // Strict fast-path ONLY inside contiguous period 1..4 runs
       if (
         me - ms === 1 &&
         lastDist <= 4 &&
         lastLen === 258 &&
         rel + 1 < B &&
-        matchStart[p + 2] - matchStart[p + 1] === 1 &&
-        mDist[matchStart[p + 1]] <= 4 &&
-        mLen[matchStart[p + 1]] >= 258
+        chunkMatchStart[rel + 2] - chunkMatchStart[rel + 1] === 1 &&
+        chunkMDist[chunkMatchStart[rel + 1]] <= 4 &&
+        chunkMLen[chunkMatchStart[rel + 1]] === 258
       ) {
         const dc = base + distCost[DIST_TO_SYM[lastDist]] + DIST_TO_EBITS[lastDist];
         let c = dc + lenCostArr[258];
-        if (c < dpCost[rel + 258]) {
-          dpCost[rel + 258] = c;
-          backLen[rel + 258] = 258;
-          backDist[rel + 258] = lastDist;
+        if (c < chunkDpCost[rel + 258]) {
+          chunkDpCost[rel + 258] = c;
+          chunkBackLen[rel + 258] = 258;
+          chunkBackDist[rel + 258] = lastDist;
         }
         c = dc + lenCostArr[257];
-        if (c < dpCost[rel + 257]) {
-          dpCost[rel + 257] = c;
-          backLen[rel + 257] = 257;
-          backDist[rel + 257] = lastDist;
+        if (c < chunkDpCost[rel + 257]) {
+          chunkDpCost[rel + 257] = c;
+          chunkBackLen[rel + 257] = 257;
+          chunkBackDist[rel + 257] = lastDist;
         }
         c = dc + lenCostArr[3];
-        if (c < dpCost[rel + 3]) {
-          dpCost[rel + 3] = c;
-          backLen[rel + 3] = 3;
-          backDist[rel + 3] = lastDist;
+        if (c < chunkDpCost[rel + 3]) {
+          chunkDpCost[rel + 3] = c;
+          chunkBackLen[rel + 3] = 3;
+          chunkBackDist[rel + 3] = lastDist;
         }
         continue;
       }
 
       let prevL = 2;
       for (let m = ms; m < me; m++) {
-        const lMax = Math.min(mLen[m], rem);
-        if (lMax <= prevL) continue;
-        const d = mDist[m];
+        const lMax = chunkMLen[m];
+        const d = chunkMDist[m];
         const dc = base + distCost[DIST_TO_SYM[d]] + DIST_TO_EBITS[d];
 
         if (lMax <= fullSublenLimit) {
           for (let l = prevL + 1; l <= lMax; l++) {
             const c = dc + lenCostArr[l];
-            if (c < dpCost[rel + l]) {
-              dpCost[rel + l] = c;
-              backLen[rel + l] = l;
-              backDist[rel + l] = d;
+            if (c < chunkDpCost[rel + l]) {
+              chunkDpCost[rel + l] = c;
+              chunkBackLen[rel + l] = l;
+              chunkBackDist[rel + l] = d;
             }
           }
         } else {
-          const denseEnd = Math.min(10, lMax);
+          const denseEnd = Math.min(7, lMax);
           for (let l = prevL + 1; l <= denseEnd; l++) {
             const c = dc + lenCostArr[l];
-            if (c < dpCost[rel + l]) {
-              dpCost[rel + l] = c;
-              backLen[rel + l] = l;
-              backDist[rel + l] = d;
+            if (c < chunkDpCost[rel + l]) {
+              chunkDpCost[rel + l] = c;
+              chunkBackLen[rel + l] = l;
+              chunkBackDist[rel + l] = d;
             }
           }
           for (let bi = 0; bi < BUCKET_LENS.length; bi++) {
@@ -1044,18 +1150,18 @@ function optimizeBlockWithSeed(
             if (l <= Math.max(prevL, denseEnd)) continue;
             if (l >= lMax) break;
             const c = dc + lenCostArr[l];
-            if (c < dpCost[rel + l]) {
-              dpCost[rel + l] = c;
-              backLen[rel + l] = l;
-              backDist[rel + l] = d;
+            if (c < chunkDpCost[rel + l]) {
+              chunkDpCost[rel + l] = c;
+              chunkBackLen[rel + l] = l;
+              chunkBackDist[rel + l] = d;
             }
           }
           for (let l = Math.max(prevL + 1, lMax - 1); l <= lMax; l++) {
             const c = dc + lenCostArr[l];
-            if (c < dpCost[rel + l]) {
-              dpCost[rel + l] = c;
-              backLen[rel + l] = l;
-              backDist[rel + l] = d;
+            if (c < chunkDpCost[rel + l]) {
+              chunkDpCost[rel + l] = c;
+              chunkBackLen[rel + l] = l;
+              chunkBackDist[rel + l] = d;
             }
           }
         }
@@ -1066,33 +1172,33 @@ function optimizeBlockWithSeed(
     let cnt = 0;
     let pos = B;
     while (pos > 0) {
-      const l = backLen[pos];
-      const d = backDist[pos];
+      const l = chunkBackLen[pos];
+      const d = chunkBackDist[pos];
       if (d === 0) {
-        tmpSyms[cnt] = raw[bStart + pos - 1];
-        tmpDists[cnt++] = 0;
+        chunkTmpSyms[cnt] = raw[bStart + pos - 1];
+        chunkTmpDists[cnt++] = 0;
         pos -= 1;
       } else {
-        tmpSyms[cnt] = l;
-        tmpDists[cnt++] = d;
+        chunkTmpSyms[cnt] = l;
+        chunkTmpDists[cnt++] = d;
         pos -= l;
       }
     }
     for (let l = 0, r = cnt - 1; l < r; l++, r--) {
-      const ts = tmpSyms[l];
-      tmpSyms[l] = tmpSyms[r];
-      tmpSyms[r] = ts;
-      const td = tmpDists[l];
-      tmpDists[l] = tmpDists[r];
-      tmpDists[r] = td;
+      const ts = chunkTmpSyms[l];
+      chunkTmpSyms[l] = chunkTmpSyms[r];
+      chunkTmpSyms[r] = ts;
+      const td = chunkTmpDists[l];
+      chunkTmpDists[l] = chunkTmpDists[r];
+      chunkTmpDists[r] = td;
     }
 
     curLitFreqs = new Int32Array(286);
     curDistFreqs = new Int32Array(30);
     curLitFreqs[256] = 1;
     for (let i = 0; i < cnt; i++) {
-      const s = tmpSyms[i];
-      const d = tmpDists[i];
+      const s = chunkTmpSyms[i];
+      const d = chunkTmpDists[i];
       if (d === 0) curLitFreqs[s]++;
       else {
         curLitFreqs[LEN_TO_SYM[s]]++;
@@ -1110,14 +1216,14 @@ function optimizeBlockWithSeed(
     if (actualBits < bestBits) {
       bestBits = actualBits;
       bestCount = cnt;
-      bestSyms = tmpSyms.slice(0, cnt);
-      bestDists = tmpDists.slice(0, cnt);
+      bestSyms = chunkTmpSyms.slice(0, cnt);
+      bestDists = chunkTmpDists.slice(0, cnt);
       bestLitFreqs = curLitFreqs;
       bestDistFreqs = curDistFreqs;
     }
     if (actualBits === prevIterBits && cnt === prevIterCnt) {
       stableRounds++;
-      if (stableRounds >= 2 && iter >= 4 && iter < iterations - 2) {
+      if (stableRounds >= 2 && iter >= 3 && iter < iterations - 2) {
         iter = Math.max(iter, iterations - 3);
       } else if (stableRounds >= 2 && iter >= iterations - 2) {
         break;
@@ -1150,37 +1256,51 @@ export interface ZopfliOptions {
 }
 
 /**
- * Pure-TS BT3 + Dual-Seed Zopfli-style optimal RFC 1950 zlib stream encoder.
+ * Pure-TS L2-cache-resident Chunked BT3 + Dual-Seed Zopfli RFC 1950 zlib encoder.
  */
 export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
   const n = raw.length;
   const rle = computeRle(raw);
-  const { matchStart, mLen, mDist } = findAllMatchesBT3(raw, rle, opts.btDepth, opts.rowLen, opts.bpp);
-  const lazy = lazyFromMatches(raw, matchStart, mLen, mDist);
+  const rleBpp = opts.bpp > 1 ? computeStepRle(raw, opts.bpp) : null;
+  const lazy = fastLazyParse(raw, rle, rleBpp, opts.bpp, 24);
   const rawSplits = findBlockSplits(lazy.syms, lazy.dists, lazy.count, opts.maxBlocks);
 
-  // Use larger 512 KB chunk cap for DP only when single block is huge
-  const MAX_DP_BYTES = 524288;
   const blockRanges: Array<[number, number, number, number]> = [];
   for (let bi = 0; bi < rawSplits.length - 1; bi++) {
     const sStart = rawSplits[bi];
     const sEnd = rawSplits[bi + 1];
     const bStart = lazy.bytePos[sStart];
     const bEnd = lazy.bytePos[sEnd];
-    if (bEnd - bStart <= MAX_DP_BYTES) {
+    if (bEnd - bStart <= CHUNK_CAP) {
       blockRanges.push([bStart, bEnd, sStart, sEnd]);
     } else {
       let curS = sStart;
       while (curS < sEnd) {
         const curB = lazy.bytePos[curS];
-        const targetB = Math.min(bEnd, curB + MAX_DP_BYTES);
+        const limitB = curB + CHUNK_CAP;
+        if (bEnd <= limitB) {
+          blockRanges.push([curB, bEnd, curS, sEnd]);
+          break;
+        }
         let nextS = curS + 1;
-        while (nextS < sEnd && lazy.bytePos[nextS] < targetB) nextS++;
+        while (nextS < sEnd && lazy.bytePos[nextS + 1] <= limitB) nextS++;
         blockRanges.push([curB, lazy.bytePos[nextS], curS, nextS]);
         curS = nextS;
       }
     }
   }
+
+  const probeDists: number[] = [];
+  if (opts.rowLen > 0 && opts.bpp > 0) {
+    const rawProbes = [opts.bpp, opts.bpp * 2, opts.rowLen - opts.bpp, opts.rowLen, opts.rowLen + opts.bpp, opts.rowLen * 2];
+    for (let i = 0; i < rawProbes.length; i++) {
+      const d = rawProbes[i];
+      if (d > 4 && d <= 32767 && !probeDists.includes(d)) probeDists.push(d);
+    }
+    probeDists.sort((a, b) => a - b);
+  }
+
+  btHead.fill(-1);
 
   const optBlocks: Array<{
     bStart: number;
@@ -1198,6 +1318,8 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
 
   for (let bi = 0; bi < blockRanges.length; bi++) {
     const [bStart, bEnd, sStart, sEnd] = blockRanges[bi];
+    findChunkMatchesBT3(raw, rle, rleBpp, opts.bpp, bStart, bEnd, opts.btDepth, probeDists);
+
     const initLitF = new Int32Array(286);
     const initDistF = new Int32Array(30);
     initLitF[256] = 1;
@@ -1211,13 +1333,10 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       }
     }
 
-    let opt = optimizeBlockWithSeed(
+    let opt = optimizeChunkWithSeed(
       raw,
       bStart,
       bEnd,
-      matchStart,
-      mLen,
-      mDist,
       initLitF,
       initDistF,
       opts.iterations,
@@ -1226,13 +1345,10 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     );
 
     if (opts.dualSeed) {
-      const opt2 = optimizeBlockWithSeed(
+      const opt2 = optimizeChunkWithSeed(
         raw,
         bStart,
         bEnd,
-        matchStart,
-        mLen,
-        mDist,
         null,
         null,
         Math.min(5, opts.iterations),
@@ -1247,9 +1363,8 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     origTotalBits += opt.bits;
   }
 
-  // Post-optimal block re-splitting & merge check
   let finalBlocks = optBlocks;
-  if ((optBlocks.length > 1 || totalOptSyms >= 1024) && totalOptSyms <= 250000) {
+  if (optBlocks.length > 1 || totalOptSyms >= 1024) {
     const allSyms = new Uint16Array(totalOptSyms);
     const allDists = new Uint16Array(totalOptSyms);
     const allBytePos = new Int32Array(totalOptSyms + 1);

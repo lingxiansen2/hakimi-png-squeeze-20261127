@@ -19,8 +19,8 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
   const rawLen0 = bestCand.raw.length;
   const densePhoto = rawLen0 > 2000000 && bestTotal > 240000;
 
-  // Pick primary finalist cleanly:
-  // Never displace a palette ct3 winner; on channel images (ct 0/2/4/6), promote strip candidate when within 7%.
+  // Deterministic finalist selection:
+  // Always keep ct3; on channel images, promote best strip candidate if within 7% of #1 zlib6
   const finalists: ScreenedCandidate[] = [];
   const stripCand = candidates.find((c) => c.isStrip && c.form === candidates[0].form);
   if (
@@ -44,24 +44,30 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     let btDepth: number;
     let maxBlocks: number;
     if (rawLen <= 1000000) {
-      iterations = isCt3 ? 9 : 6;
-      btDepth = isCt3 ? 52 : 40;
-      maxBlocks = 24;
+      const denseSmall = !isCt3 && cand.bestTotalBytes > 60000;
+      iterations = isCt3 ? 8 : (denseSmall ? 5 : 7);
+      btDepth = isCt3 ? 56 : (denseSmall ? 32 : 48);
+      maxBlocks = denseSmall ? 16 : 24;
     } else if (rawLen <= 2000000) {
       iterations = 5;
-      btDepth = 36;
+      btDepth = 32;
       maxBlocks = 20;
     } else if (isDense) {
       iterations = 3;
-      btDepth = 24;
+      btDepth = 20;
       maxBlocks = 10;
+    } else if (cand.form.bpp <= 3) {
+      const semiDense = cand.bestTotalBytes > 120000;
+      iterations = semiDense ? 8 : 5;
+      btDepth = semiDense ? 28 : 24;
+      maxBlocks = 18;
     } else {
-      iterations = cand.form.bpp <= 3 ? 10 : 5;
-      btDepth = cand.form.bpp <= 3 ? 40 : 32;
-      maxBlocks = 24;
+      iterations = 3;
+      btDepth = 20;
+      maxBlocks = 16;
     }
-    const fullSublenLimit = rawLen <= 1000000 ? 20 : 10;
-    const dualSeed = k === 0 && isCt3;
+    const fullSublenLimit = rawLen <= 1000000 ? 12 : 8;
+    const dualSeed = false;
 
     const zop = zopfliZlib(cand.raw, {
       iterations,
@@ -80,7 +86,6 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     }
   }
 
-  // Only run zlib level-9 fallback if Zopfli did not improve on level-6 screen
   if (bestTotal >= bestCand.bestTotalBytes) {
     for (const strat of [constants.Z_DEFAULT_STRATEGY, constants.Z_FILTERED]) {
       const z = deflateSync(bestCand.raw, { level: 9, memLevel: 9, strategy: strat });
