@@ -1191,6 +1191,7 @@ function buildWasmModule(): WebAssembly.Module {
 
       f3.get(idxA);
       f3.get(pA); f3.get(pB); f3.get(pA); f3.get(pB); f3.op(OP.i64_le_u); f3.op(OP.select);
+      f3.tee(pA);
       f3.store64(RMQ_PAIR_PTR);
 
       for (let lv = 1; lv <= 4; lv++) {
@@ -1198,10 +1199,10 @@ function buildWasmModule(): WebAssembly.Module {
         const prevOff = (lv - 1) << 12;
         const curOff = lv << 12;
         f3.get(posLocal); f3.i32(step); f3.op(OP.i32_add); f3.i32(511); f3.op(OP.i32_and); f3.i32(3); f3.op(OP.i32_shl); f3.set(idxB);
-        f3.get(idxA); f3.load64(RMQ_PAIR_PTR + prevOff); f3.set(pA);
         f3.get(idxB); f3.load64(RMQ_PAIR_PTR + prevOff); f3.set(pB);
         f3.get(idxA);
         f3.get(pA); f3.get(pB); f3.get(pA); f3.get(pB); f3.op(OP.i64_le_u); f3.op(OP.select);
+        if (lv < 4) f3.tee(pA);
         f3.store64(RMQ_PAIR_PTR + curOff);
       }
     };
