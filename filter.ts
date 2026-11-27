@@ -404,11 +404,20 @@ function buildNLogN(maxN: number): Float64Array {
   return t;
 }
 
-function precomputeRawMatrices(samples: Uint8Array, width: number, height: number, bpp: number): Uint8Array[] {
+function precomputeRawMatrices(
+  samples: Uint8Array,
+  width: number,
+  height: number,
+  bpp: number,
+  skipAvg = false,
+): Uint8Array[] {
   const stride = width * bpp;
   const rowLen = stride + 1;
-  const mats = Array.from({ length: 5 }, () => new Uint8Array(height * rowLen));
+  const mats = Array.from({ length: 5 }, (_, t) =>
+    skipAvg && t === 3 ? new Uint8Array(0) : new Uint8Array(height * rowLen),
+  );
   for (let t = 0; t < 5; t++) {
+    if (skipAvg && t === 3) continue;
     const dst = mats[t];
     for (let y = 0; y < height; y++) {
       const at = y * rowLen;
@@ -709,9 +718,16 @@ function viterbiStrip(
   return assembleFromRowChoices(mats, rowChoices, height, rowLen);
 }
 
-function buildExactUp(mat0: Uint8Array, samples: Uint8Array, height: number, stride: number): Uint8Array | null {
+function buildExactUp(
+  mat0: Uint8Array,
+  samples: Uint8Array,
+  height: number,
+  stride: number,
+  minRun = 1,
+): Uint8Array | null {
   const rowLen = stride + 1;
   const out = mat0.slice();
+  const isDup = new Uint8Array(height);
   let dupCount = 0;
   for (let y = 1; y < height; y++) {
     const a = y * stride;
@@ -728,12 +744,28 @@ function buildExactUp(mat0: Uint8Array, samples: Uint8Array, height: number, str
     }
     // Leave all-zero background rows as filter 0 so 0x00 runs stay contiguous across rows
     if (same && zeros < stride) {
-      out[y * rowLen] = 2;
-      out.fill(0, y * rowLen + 1, (y + 1) * rowLen);
+      isDup[y] = 1;
       dupCount++;
     }
   }
-  return dupCount >= 4 ? out : null;
+  if (dupCount < 4) return null;
+  let y = 1;
+  while (y < height) {
+    if (!isDup[y]) {
+      y++;
+      continue;
+    }
+    let y1 = y + 1;
+    while (y1 < height && isDup[y1]) y1++;
+    if (y1 - y >= minRun) {
+      for (let r = y; r < y1; r++) {
+        out[r * rowLen] = 2;
+        out.fill(0, r * rowLen + 1, (r + 1) * rowLen);
+      }
+    }
+    y = y1;
+  }
+  return out;
 }
 
 /**
@@ -801,6 +833,7 @@ function lzRowRefine(
   rowLen: number,
   bpp: number,
   passes: Array<[number, number, number, number]>,
+  filterList = [0, 1, 2, 4],
 ): Uint8Array {
   const fChoice = new Uint8Array(height);
   for (let y = 0; y < height; y++) fChoice[y] = baseRaw[y * rowLen];
@@ -847,7 +880,8 @@ function lzRowRefine(
           break;
         }
       }
-      for (const f of [0, 1, 2, 4]) {
+      for (let fi2 = 0; fi2 < filterList.length; fi2++) {
+        const f = filterList[fi2];
         if (uniform && f === f0) continue;
         for (let y = y0; y < y1; y++) {
           wasmEngine.lzRowWrite(y * rowLen, mats[f].subarray(y * rowLen, (y + 1) * rowLen));
@@ -924,9 +958,11 @@ function generateVariants(
 
     if (mode === 'ct3-secondary') return out;
 
-    const exUp = buildExactUp(mats[0], samples, height, stride);
+    const exUp = buildExactUp(mats[0], samples, height, stride, 1);
     if (exUp !== null) {
       out.push({ name: 'exactUp', raw: exUp, isStrip: false });
+      const exUp2 = buildExactUp(mats[0], samples, height, stride, 2);
+      if (exUp2 !== null) out.push({ name: 'exactUp2', raw: exUp2, isStrip: false });
     } else {
       out.push({ name: 'r4p8', raw: viterbiStrip(mats, height, rowLen, 4, 8, true, 3, 1, 2, false), isStrip: true });
     }
@@ -957,8 +993,12 @@ function generateVariants(
     if (baseEstBytes > 60000) {
       out.push({ name: 'r1p2', raw: viterbiStrip(mats, height, rowLen, 1, 2, false, 4, 1, 0, false), isStrip: true });
     } else {
-      const vs8bi = viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, true);
-      out.push({ name: 'vs8p12bi', raw: vs8bi, isStrip: true });
+      const vs8 = viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false);
+      out.push({
+        name: 'vs8p12bi',
+        raw: lzRowRefine(mats, vs8, height, rowLen, bpp, [[8, 3, 4, 16], [4, 3, 4, 16], [2, 3, 4, 16], [8, 3, 4, 16], [4, 3, 4, 16]]),
+        isStrip: true,
+      });
     }
   } else if (rawPixels <= 3000000) {
     if (baseEstBytes > 300000) {
@@ -994,11 +1034,16 @@ export interface ScreenedCandidate {
 const FAST_OPTS = { level: 1, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 
-function rawDigest(raw: Uint8Array): number {
+function rawDigest(raw: Uint8Array, rowLen = 0): number {
   let h = 2166136261;
   const step = Math.max(1, raw.length >>> 10);
   for (let i = 0; i < raw.length; i += step) {
     h = Math.imul(h ^ raw[i], 16777619);
+  }
+  if (rowLen > 1) {
+    for (let i = 0; i < raw.length; i += rowLen) {
+      h = Math.imul(h ^ raw[i], 16777619);
+    }
   }
   return h >>> 0;
 }
@@ -1032,13 +1077,14 @@ export function screenCandidates(
       }
       variants = [{ name: '0', raw: m0, isStrip: false }];
     } else {
-      const mats = precomputeRawMatrices(form.samples, width, height, form.bpp);
       let mode: 'ct3-primary' | 'ct3-secondary' | 'channels';
       if (form.colourType === 3) {
         mode = form.label === 'ct3-count' ? 'ct3-primary' : 'ct3-secondary';
       } else {
         mode = 'channels';
       }
+      const skipAvg = mode === 'channels' && height * width * form.bpp > 1200000;
+      const mats = precomputeRawMatrices(form.samples, width, height, form.bpp, skipAvg);
       let baseEst = 0;
       if (mode === 'channels') {
         cachedZ4 = deflateSync(mats[4], FAST_OPTS);
@@ -1057,13 +1103,14 @@ export function screenCandidates(
     const seenHash = new Set<number>();
     const formEntries: typeof prePool = [];
 
+    const rowLen = width * form.bpp + 1;
     for (let vi = 0; vi < variants.length; vi++) {
       const v = variants[vi];
-      const sig = rawDigest(v.raw);
+      const sig = rawDigest(v.raw, rowLen);
       if (seenHash.has(sig)) continue;
       seenHash.add(sig);
 
-      const usedScreen = v.isStrip || v.name === 'exactUp';
+      const usedScreen = v.isStrip || v.name === 'exactUp' || v.name === 'exactUp2';
       const z = !usedScreen && v.name === '4' && cachedZ4 !== null ? cachedZ4 : deflateSync(v.raw, usedScreen ? SCREEN_OPTS : FAST_OPTS);
       formEntries.push({
         form,
@@ -1090,14 +1137,27 @@ export function screenCandidates(
       const tspCols = buildCooccurrenceOrder(rgba, width, height, info.colours);
       const tspForm = makePaletteForm(rgba, tspCols, 'ct3-tsp');
       const tspMats = precomputeRawMatrices(tspForm.samples, width, height, 1);
-      const tspEx = buildExactUp(tspMats[0], tspForm.samples, height, width);
+      const tspEx = buildExactUp(tspMats[0], tspForm.samples, height, width, 1);
       const tspRaw = tspEx ?? tspMats[0];
-      const tz = deflateSync(tspRaw, SCREEN_OPTS);
+      let tz = deflateSync(tspRaw, SCREEN_OPTS);
+      let tspName = tspEx !== null ? 'exactUp' : '0';
+      let bestTspRaw = tspRaw;
+      if (tspEx !== null) {
+        const tspEx2 = buildExactUp(tspMats[0], tspForm.samples, height, width, 2);
+        if (tspEx2 !== null && rawDigest(tspEx2) !== rawDigest(tspEx)) {
+          const tz2 = deflateSync(tspEx2, SCREEN_OPTS);
+          if (tz2.length < tz.length) {
+            tz = tz2;
+            tspName = 'exactUp2';
+            bestTspRaw = tspEx2;
+          }
+        }
+      }
       prePool.push({
         form: tspForm,
-        filterName: tspEx !== null ? 'exactUp' : '0',
+        filterName: tspName,
         isStrip: false,
-        raw: tspRaw,
+        raw: bestTspRaw,
         fastTotal: tz.length + tspForm.chunkOverhead,
         screenZlib: new Uint8Array(tz.buffer, tz.byteOffset, tz.length),
       });

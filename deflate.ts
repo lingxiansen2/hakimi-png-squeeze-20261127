@@ -316,12 +316,120 @@ function encodeCodeLengthRle(
 
 const rleSymsTmp = new Uint8Array(320);
 const rleExtraTmp = new Uint8Array(320);
+const rleDpSymsTmp = new Uint8Array(320);
+const rleDpExtraTmp = new Uint8Array(320);
+const clDp = new Int32Array(320);
+const clPrev = new Int32Array(320);
+const clSymC = new Uint8Array(320);
+const clExtC = new Uint8Array(320);
 const allLensTmp = new Uint8Array(320);
 const clFreqsTmp = new Int32Array(19);
+
+function encodeCodeLengthRleDP(
+  allLens: Uint8Array,
+  total: number,
+  outSyms: Uint8Array,
+  outExtra: Uint8Array,
+): number {
+  let k = encodeCodeLengthRle(allLens, total, outSyms, outExtra);
+  clFreqsTmp.fill(0);
+  for (let i = 0; i < k; i++) clFreqsTmp[outSyms[i]]++;
+  let clLens = huffmanLengths(clFreqsTmp, 19, 7);
+  const evalHeader = (syms: Uint8Array, count: number, lens: Uint8Array): number => {
+    let hclen = 19;
+    while (hclen > 4 && lens[CL_ORDER[hclen - 1]] === 0) hclen--;
+    let b = hclen * 3;
+    for (let i = 0; i < count; i++) {
+      const s = syms[i];
+      b += lens[s];
+      if (s === 16) b += 2;
+      else if (s === 17) b += 3;
+      else if (s === 18) b += 7;
+    }
+    return b;
+  };
+  let bestHdr = evalHeader(outSyms, k, clLens);
+
+  for (let round = 0; round < 2; round++) {
+    clDp.fill(1e9, 0, total + 1);
+    clDp[0] = 0;
+    for (let p = 0; p < total; p++) {
+      const d0 = clDp[p];
+      if (d0 >= 1e9) continue;
+      const v = allLens[p];
+      if (clLens[v] > 0 && d0 + clLens[v] < clDp[p + 1]) {
+        clDp[p + 1] = d0 + clLens[v];
+        clPrev[p + 1] = p;
+        clSymC[p + 1] = v;
+        clExtC[p + 1] = 0;
+      }
+      let run = 1;
+      while (p + run < total && allLens[p + run] === v) run++;
+      if (v === 0) {
+        if (clLens[17] > 0) {
+          const c17 = d0 + clLens[17] + 3;
+          const m17 = Math.min(10, run);
+          for (let r = 3; r <= m17; r++) {
+            if (c17 < clDp[p + r]) {
+              clDp[p + r] = c17;
+              clPrev[p + r] = p;
+              clSymC[p + r] = 17;
+              clExtC[p + r] = r - 3;
+            }
+          }
+        }
+        if (clLens[18] > 0) {
+          const c18 = d0 + clLens[18] + 7;
+          const m18 = Math.min(138, run);
+          for (let r = 11; r <= m18; r++) {
+            if (c18 < clDp[p + r]) {
+              clDp[p + r] = c18;
+              clPrev[p + r] = p;
+              clSymC[p + r] = 18;
+              clExtC[p + r] = r - 11;
+            }
+          }
+        }
+      } else if (p > 0 && allLens[p - 1] === v && clLens[16] > 0) {
+        const c16 = d0 + clLens[16] + 2;
+        const m16 = Math.min(6, run);
+        for (let r = 3; r <= m16; r++) {
+          if (c16 < clDp[p + r]) {
+            clDp[p + r] = c16;
+            clPrev[p + r] = p;
+            clSymC[p + r] = 16;
+            clExtC[p + r] = r - 3;
+          }
+        }
+      }
+    }
+    let nk = 0;
+    for (let p = total; p > 0; p = clPrev[p]) nk++;
+    let idx = nk;
+    for (let p = total; p > 0; p = clPrev[p]) {
+      idx--;
+      rleDpSymsTmp[idx] = clSymC[p];
+      rleDpExtraTmp[idx] = clExtC[p];
+    }
+    clFreqsTmp.fill(0);
+    for (let i = 0; i < nk; i++) clFreqsTmp[rleDpSymsTmp[i]]++;
+    const nextClLens = huffmanLengths(clFreqsTmp, 19, 7);
+    const nextHdr = evalHeader(rleDpSymsTmp, nk, nextClLens);
+    if (nextHdr < bestHdr) {
+      bestHdr = nextHdr;
+      k = nk;
+      outSyms.set(rleDpSymsTmp.subarray(0, nk), 0);
+      outExtra.set(rleDpExtraTmp.subarray(0, nk), 0);
+    }
+    clLens = nextClLens;
+  }
+  return k;
+}
 
 function prepareDynamicHeader(
   litLens: Uint8Array,
   distLens: Uint8Array,
+  useOptRle = false,
 ): {
   hlit: number;
   hdist: number;
@@ -340,7 +448,9 @@ function prepareDynamicHeader(
 
   allLensTmp.set(litLens.subarray(0, hlit), 0);
   allLensTmp.set(distLens.subarray(0, hdist), hlit);
-  const rleCount = encodeCodeLengthRle(allLensTmp, hlit + hdist, rleSymsTmp, rleExtraTmp);
+  const rleCount = useOptRle
+    ? encodeCodeLengthRleDP(allLensTmp, hlit + hdist, rleSymsTmp, rleExtraTmp)
+    : encodeCodeLengthRle(allLensTmp, hlit + hdist, rleSymsTmp, rleExtraTmp);
 
   clFreqsTmp.fill(0);
   for (let i = 0; i < rleCount; i++) clFreqsTmp[rleSymsTmp[i]]++;
@@ -410,7 +520,7 @@ export function measureFixedBlockBits(litFreqs: Int32Array, distFreqs: Int32Arra
   return bits;
 }
 
-function optimizeHuffmanForRle(freqs: Int32Array, n: number, tol: number): Int32Array {
+function optimizeHuffmanForRle(freqs: Int32Array, n: number, tol: number, minRun = 3): Int32Array {
   let lastNonZero = n - 1;
   while (lastNonZero >= 0 && freqs[lastNonZero] === 0) lastNonZero--;
   if (lastNonZero <= 2) return freqs;
@@ -430,7 +540,7 @@ function optimizeHuffmanForRle(freqs: Int32Array, n: number, tol: number): Int32
       sum += out[j];
       j++;
     }
-    if (j - i >= 3) {
+    if (j - i >= minRun) {
       const avg = Math.max(1, Math.round(sum / (j - i)));
       for (let k = i; k < j; k++) out[k] = avg;
     }
@@ -492,7 +602,11 @@ export function fastDynamicBlockBits(litFreqs: Int32Array, distFreqs: Int32Array
   return dyn < fix ? dyn : fix;
 }
 
-export function selectBestDynamicTrees(litFreqs: Int32Array, distFreqs: Int32Array): {
+export function selectBestDynamicTrees(
+  litFreqs: Int32Array,
+  distFreqs: Int32Array,
+  exhaustive = true,
+): {
   litLens: Uint8Array;
   distLens: Uint8Array;
   hdr: ReturnType<typeof prepareDynamicHeader>;
@@ -500,21 +614,27 @@ export function selectBestDynamicTrees(litFreqs: Int32Array, distFreqs: Int32Arr
 } {
   let bestLitLens = huffmanLengths(litFreqs, 286, 15);
   let bestDistLens = huffmanLengths(distFreqs, 30, 15);
-  let bestHdr = prepareDynamicHeader(bestLitLens, bestDistLens);
+  let bestHdr = prepareDynamicHeader(bestLitLens, bestDistLens, exhaustive);
   let bestBits = measureBlockBits(litFreqs, distFreqs, bestLitLens, bestDistLens, bestHdr.headerBits);
 
-  for (const tol of [0.01, 0.02, 0.05, 0.08, 0.12, 0.18, 0.25]) {
-    const smL = optimizeHuffmanForRle(litFreqs, 286, tol);
-    const smD = optimizeHuffmanForRle(distFreqs, 30, tol);
-    const ll = huffmanLengths(smL, 286, 15);
-    const dl = huffmanLengths(smD, 30, 15);
-    const h = prepareDynamicHeader(ll, dl);
-    const b = measureBlockBits(litFreqs, distFreqs, ll, dl, h.headerBits);
-    if (b < bestBits) {
-      bestBits = b;
-      bestLitLens = ll;
-      bestDistLens = dl;
-      bestHdr = h;
+  const tols = exhaustive ? [0.01, 0.02, 0.04, 0.05, 0.08, 0.12, 0.18, 0.25, 0.35] : [0.01, 0.02, 0.05, 0.08, 0.12, 0.18, 0.25];
+  const minRuns = exhaustive ? [3, 2] : [3];
+  for (let ti = 0; ti < tols.length; ti++) {
+    const tol = tols[ti];
+    for (let mi = 0; mi < minRuns.length; mi++) {
+      const mr = minRuns[mi];
+      const smL = optimizeHuffmanForRle(litFreqs, 286, tol, mr);
+      const smD = optimizeHuffmanForRle(distFreqs, 30, tol, mr);
+      const ll = huffmanLengths(smL, 286, 15);
+      const dl = huffmanLengths(smD, 30, 15);
+      const h = prepareDynamicHeader(ll, dl, exhaustive);
+      const b = measureBlockBits(litFreqs, distFreqs, ll, dl, h.headerBits);
+      if (b < bestBits) {
+        bestBits = b;
+        bestLitLens = ll;
+        bestDistLens = dl;
+        bestHdr = h;
+      }
     }
   }
 
@@ -609,9 +729,13 @@ function writeBlock(
   bw.writeBits(litCodes[256], litLens[256]);
 }
 
+let rle1Scratch = new Uint16Array(0);
+let rleBppScratch = new Uint16Array(0);
+
 function computeRle(raw: Uint8Array): Uint16Array {
   const n = raw.length;
-  const rle = new Uint16Array(n);
+  if (rle1Scratch.length < n) rle1Scratch = new Uint16Array(n);
+  const rle = rle1Scratch.subarray(0, n);
   if (n === 0) return rle;
   rle[n - 1] = 1;
   for (let i = n - 2; i >= 0; i--) {
@@ -627,8 +751,13 @@ function computeRle(raw: Uint8Array): Uint16Array {
 
 function computeStepRle(raw: Uint8Array, step: number): Uint16Array {
   const n = raw.length;
-  const rle = new Uint16Array(n);
-  if (n <= step) return rle;
+  if (rleBppScratch.length < n) rleBppScratch = new Uint16Array(n);
+  const rle = rleBppScratch.subarray(0, n);
+  if (n <= step) {
+    rle.fill(0);
+    return rle;
+  }
+  rle.fill(0, n - step, n);
   let run = 0;
   for (let i = n - 1 - step; i >= 0; i--) {
     if (raw[i] === raw[i + step]) {
@@ -636,6 +765,7 @@ function computeStepRle(raw: Uint8Array, step: number): Uint16Array {
       rle[i] = run;
     } else {
       run = 0;
+      rle[i] = 0;
     }
   }
   return rle;
@@ -652,6 +782,10 @@ const lzPrev = new Int32Array(32768);
 const chunkTmpSyms = new Uint16Array(CHUNK_CAP);
 const chunkTmpDists = new Uint16Array(CHUNK_CAP);
 
+let lazySymsBuf = new Uint16Array(0);
+let lazyDistsBuf = new Uint16Array(0);
+let lazyBytePosBuf = new Int32Array(0);
+
 /**
  * Fast initial lazy LZ77 parse over the full stream for initial block splitting.
  * Uses Math.imul 16-bit hash and RLE/period shortcuts (~25ms on 3.7MB).
@@ -664,9 +798,14 @@ function fastLazyParse(
   maxChain: number,
 ): { syms: Uint16Array; dists: Uint16Array; bytePos: Int32Array; count: number } {
   const n = raw.length;
-  const syms = new Uint16Array(n);
-  const dists = new Uint16Array(n);
-  const bytePos = new Int32Array(n + 1);
+  if (lazySymsBuf.length < n) {
+    lazySymsBuf = new Uint16Array(n);
+    lazyDistsBuf = new Uint16Array(n);
+    lazyBytePosBuf = new Int32Array(n + 1);
+  }
+  const syms = lazySymsBuf;
+  const dists = lazyDistsBuf;
+  const bytePos = lazyBytePosBuf;
   lzHead.fill(-1);
   lzPrev.fill(-1);
 
@@ -1776,7 +1915,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
             df[DIST_TO_SYM[d]]++;
           }
         }
-        const { dynBits } = selectBestDynamicTrees(lf, df);
+        const { dynBits } = selectBestDynamicTrees(lf, df, false);
         const fixBits = measureFixedBlockBits(lf, df);
         const bits = Math.min(dynBits, fixBits);
         tot += bits;
@@ -1797,12 +1936,12 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     let chosen = topEval;
     let botSplits: number[] = [];
     if (opts.bottomUpSplit !== false) {
-      botSplits = findBlockSplitsBottomUp(allSyms, allDists, totalOptSyms, Math.max(opts.maxBlocks, 32), reProbes, opts.fineSplit ? 96 : 48);
+      botSplits = findBlockSplitsBottomUp(allSyms, allDists, totalOptSyms, Math.max(opts.maxBlocks, 32), reProbes, opts.fineSplit ? 64 : 48);
       const botEval = evalSplitsExact(botSplits);
       if (botEval.tot < chosen.tot) chosen = botEval;
     }
     if (opts.bottomUpSplit !== false && totalOptSyms >= 4096) {
-      const unionSplits = findBlockSplitsUnionDP(allSyms, allDists, totalOptSyms, [topSplits, botSplits, reProbes], opts.fineSplit ? 48 : 28);
+      const unionSplits = findBlockSplitsUnionDP(allSyms, allDists, totalOptSyms, [topSplits, botSplits, reProbes], opts.fineSplit ? 34 : 28);
       const unionEval = evalSplitsExact(unionSplits);
       if (unionEval.tot < chosen.tot) chosen = unionEval;
     }
@@ -1817,7 +1956,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       const reOptBlocks: typeof optBlocks = [];
       let reOptBits = 0;
       let prevEnd = -1;
-      const reBt = Math.min(opts.btDepth, useFine ? 256 : 160);
+      const reBt = Math.min(opts.btDepth, isSmall ? 256 : (useFine ? 192 : 160));
       for (let bi = 0; bi < finalBlocks.length; bi++) {
         const fb = finalBlocks[bi];
         const bLen = fb.bEnd - fb.bStart;
@@ -1973,7 +2112,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
             df[DIST_TO_SYM[d]]++;
           }
         }
-        const { dynBits } = selectBestDynamicTrees(lf, df);
+        const { dynBits } = selectBestDynamicTrees(lf, df, false);
         const fixBits = measureFixedBlockBits(lf, df);
         const bits = Math.min(dynBits, fixBits);
         pass2Tot += bits;
