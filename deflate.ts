@@ -403,7 +403,7 @@ function selectBestDynamicTrees(litFreqs: Int32Array, distFreqs: Int32Array): {
   let bestHdr = prepareDynamicHeader(bestLitLens, bestDistLens);
   let bestBits = measureBlockBits(litFreqs, distFreqs, bestLitLens, bestDistLens, bestHdr.headerBits);
 
-  for (const tol of [0.02, 0.05, 0.1, 0.18]) {
+  for (const tol of [0.01, 0.02, 0.05, 0.08, 0.12, 0.18, 0.25]) {
     const smL = optimizeHuffmanForRle(litFreqs, 286, tol);
     const smD = optimizeHuffmanForRle(distFreqs, 30, tol);
     const ll = huffmanLengths(smL, 286, 15);
@@ -707,12 +707,149 @@ function exactSymbolRangeBits(
   return dyn < fix ? dyn : fix;
 }
 
+function bitsFromFreqs(litF: Int32Array, distF: Int32Array): number {
+  const litLens = huffmanLengths(litF, 286, 15);
+  const distLens = huffmanLengths(distF, 30, 15);
+  const hdr = prepareDynamicHeader(litLens, distLens);
+  const dyn = measureBlockBits(litF, distF, litLens, distLens, hdr.headerBits);
+  const fix = measureFixedBlockBits(litF, distF);
+  return dyn < fix ? dyn : fix;
+}
+
+function findBlockSplitsBottomUp(
+  syms: Uint16Array,
+  dists: Uint16Array,
+  count: number,
+  maxBlocks: number,
+  extraProbes: number[] | null,
+): number[] {
+  if (count < 512) return [0, count];
+  const segs: number[] = [0];
+  const minSeg = 256;
+  const targetSegs = 48;
+  const step = Math.max(512, Math.floor(count / targetSegs));
+  const rawPts: number[] = [];
+  for (let p = step; p < count - minSeg; p += step) rawPts.push(p);
+  if (extraProbes !== null && extraProbes.length > 0) {
+    for (let i = 0; i < extraProbes.length; i++) rawPts.push(extraProbes[i]);
+  }
+  rawPts.sort((a, b) => a - b);
+  for (let i = 0; i < rawPts.length; i++) {
+    const p = rawPts[i];
+    if (p - segs[segs.length - 1] >= minSeg && count - p >= minSeg) {
+      segs.push(p);
+    }
+  }
+  segs.push(count);
+  if (segs.length <= 2) return segs;
+
+  const m = segs.length - 1;
+  const segLits: Int32Array[] = [];
+  const segDists: Int32Array[] = [];
+  const activeCost: number[] = [];
+
+  for (let i = 0; i < m; i++) {
+    const lf = new Int32Array(286);
+    const df = new Int32Array(30);
+    const l = segs[i];
+    const r = segs[i + 1];
+    for (let k = l; k < r; k++) {
+      const s = syms[k];
+      const d = dists[k];
+      if (d === 0) lf[s]++;
+      else {
+        lf[LEN_TO_SYM[s]]++;
+        df[DIST_TO_SYM[d]]++;
+      }
+    }
+    segLits.push(lf);
+    segDists.push(df);
+    tmpLitF.set(lf);
+    tmpLitF[256] = 1;
+    activeCost.push(bitsFromFreqs(tmpLitF, df));
+  }
+
+  const pairBits = (i: number): number => {
+    const lf0 = segLits[i];
+    const lf1 = segLits[i + 1];
+    const df0 = segDists[i];
+    const df1 = segDists[i + 1];
+    for (let j = 0; j < 286; j++) tmpLitF[j] = lf0[j] + lf1[j];
+    tmpLitF[256] = 1;
+    for (let j = 0; j < 30; j++) tmpDistF[j] = df0[j] + df1[j];
+    return bitsFromFreqs(tmpLitF, tmpDistF);
+  };
+
+  const activeDelta: number[] = [];
+  for (let i = 0; i < m - 1; i++) {
+    activeDelta.push(pairBits(i) - (activeCost[i] + activeCost[i + 1]));
+  }
+
+  let curM = m;
+  while (curM > 1) {
+    let bestI = 0;
+    let bestD = activeDelta[0];
+    for (let i = 1; i < curM - 1; i++) {
+      if (activeDelta[i] < bestD) {
+        bestD = activeDelta[i];
+        bestI = i;
+      }
+    }
+    if (bestD > 0 && curM <= maxBlocks) break;
+
+    activeCost[bestI] = activeCost[bestI] + activeCost[bestI + 1] + bestD;
+    const lf0 = segLits[bestI];
+    const lf1 = segLits[bestI + 1];
+    for (let j = 0; j < 286; j++) lf0[j] += lf1[j];
+    const df0 = segDists[bestI];
+    const df1 = segDists[bestI + 1];
+    for (let j = 0; j < 30; j++) df0[j] += df1[j];
+
+    segLits.splice(bestI + 1, 1);
+    segDists.splice(bestI + 1, 1);
+    activeCost.splice(bestI + 1, 1);
+    segs.splice(bestI + 1, 1);
+    activeDelta.splice(bestI, 1);
+    curM--;
+    if (bestI > 0) {
+      activeDelta[bestI - 1] = pairBits(bestI - 1) - (activeCost[bestI - 1] + activeCost[bestI]);
+    }
+    if (bestI < curM - 1) {
+      activeDelta[bestI] = pairBits(bestI) - (activeCost[bestI] + activeCost[bestI + 1]);
+    }
+  }
+
+  // Slide internal boundaries locally to snap exact symbol transition
+  for (let k = 1; k < segs.length - 1; k++) {
+    const l = segs[k - 1];
+    const r = segs[k + 1];
+    let bestAt = segs[k];
+    let bestC = exactSymbolRangeBits(syms, dists, l, bestAt) + exactSymbolRangeBits(syms, dists, bestAt, r);
+    let slide = Math.min(256, Math.max(32, Math.floor(Math.min(bestAt - l, r - bestAt) / 4)));
+    while (slide >= 32) {
+      for (const cand of [bestAt - slide, bestAt + slide]) {
+        if (cand - l < 128 || r - cand < 128) continue;
+        const c = exactSymbolRangeBits(syms, dists, l, cand) + exactSymbolRangeBits(syms, dists, cand, r);
+        if (c < bestC) {
+          bestC = c;
+          bestAt = cand;
+        }
+      }
+      slide >>= 1;
+    }
+    segs[k] = bestAt;
+  }
+
+  return segs;
+}
+
 function findBlockSplits(
   syms: Uint16Array,
   dists: Uint16Array,
   count: number,
   maxBlocks: number,
   fine = false,
+  extraProbes: number[] | null = null,
 ): number[] {
   const splits = [0, count];
   if (count < 512) return splits;
@@ -720,7 +857,7 @@ function findBlockSplits(
   const evalSplit = (l: number, r: number): { at: number; gain: number } => {
     if (r - l < 512) return { at: -1, gain: 0 };
     const full = exactSymbolRangeBits(syms, dists, l, r);
-    const numProbes = r - l > 60000 ? (fine ? 11 : 7) : (fine ? 13 : 9);
+    const numProbes = r - l > 60000 ? (fine ? 13 : 7) : (fine ? 15 : 9);
     let bestAt = -1;
     let bestCost = full;
     for (let k = 1; k < numProbes; k++) {
@@ -732,8 +869,33 @@ function findBlockSplits(
         bestAt = m;
       }
     }
+    if (extraProbes !== null && extraProbes.length > 0) {
+      // Binary search first extraProbe >= l + 128
+      let lo = 0;
+      let hi = extraProbes.length;
+      const loBound = l + 128;
+      const hiBound = r - 128;
+      while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        if (extraProbes[mid] < loBound) lo = mid + 1;
+        else hi = mid;
+      }
+      // Sample up to 20 transition probes inside [l+128, r-128]
+      let endIdx = lo;
+      while (endIdx < extraProbes.length && extraProbes[endIdx] <= hiBound) endIdx++;
+      const span = endIdx - lo;
+      const stride = span > 20 ? Math.ceil(span / 20) : 1;
+      for (let pi = lo; pi < endIdx; pi += stride) {
+        const m = extraProbes[pi];
+        const c = exactSymbolRangeBits(syms, dists, l, m) + exactSymbolRangeBits(syms, dists, m, r);
+        if (c < bestCost) {
+          bestCost = c;
+          bestAt = m;
+        }
+      }
+    }
     if (bestAt < 0) return { at: -1, gain: 0 };
-    const minStep = r - l > 60000 ? (fine ? 128 : 256) : (fine ? 32 : 64);
+    const minStep = r - l > 60000 ? (fine ? 64 : 256) : (fine ? 24 : 64);
     let step = Math.max(minStep, Math.floor((r - l) / (numProbes * 2)));
     while (step >= minStep) {
       for (const cand of [bestAt - step, bestAt + step]) {
@@ -994,17 +1156,72 @@ export interface ZopfliOptions {
   dualSeed: boolean;
   fullSublenLimit: number;
   reDpIters?: number;
+  basins?: number;
+  bottomUpSplit?: boolean;
+}
+
+function findBytePosSym(bytePos: Int32Array, count: number, targetByte: number): number {
+  let lo = 0;
+  let hi = count;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (bytePos[mid] < targetByte) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+}
+
+function collectSplitProbes(
+  raw: Uint8Array,
+  rowLen: number,
+  syms: Uint16Array,
+  dists: Uint16Array,
+  bytePos: Int32Array,
+  count: number,
+): number[] {
+  const probes: number[] = [];
+  if (rowLen > 1) {
+    for (let off = rowLen; off < raw.length; off += rowLen) {
+      if (raw[off] !== raw[off - rowLen]) {
+        const sIdx = findBytePosSym(bytePos, count, off);
+        if (sIdx > 0 && sIdx < count) probes.push(sIdx);
+      }
+    }
+  }
+  let i = 0;
+  while (i < count) {
+    if (dists[i] > 0 && syms[i] === 258) {
+      let j = i + 1;
+      while (j < count && dists[j] > 0 && syms[j] === 258) j++;
+      if (j - i >= 4) {
+        if (i > 0) probes.push(i);
+        if (j < count) probes.push(j);
+      }
+      i = j;
+    } else {
+      i++;
+    }
+  }
+  if (probes.length <= 1) return probes;
+  probes.sort((a, b) => a - b);
+  const uniq = [probes[0]];
+  for (let k = 1; k < probes.length; k++) {
+    if (probes[k] !== probes[k - 1]) uniq.push(probes[k]);
+  }
+  return uniq;
 }
 
 /**
- * Pure-TS L2-cache-resident Chunked BT3 + Dual-Seed Zopfli RFC 1950 zlib encoder.
+ * WASM L2-cache-resident Chunked BT4+HC3 + Multi-Basin Zopfli RFC 1950 zlib encoder.
  */
 export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
   const n = raw.length;
   const rle = computeRle(raw);
   const rleBpp = opts.bpp > 1 ? computeStepRle(raw, opts.bpp) : null;
   const lazy = fastLazyParse(raw, rle, rleBpp, opts.bpp, 24);
-  const rawSplits = findBlockSplits(lazy.syms, lazy.dists, lazy.count, opts.maxBlocks);
+  const isSmall = n <= 1000000;
+  const initProbes = isSmall ? collectSplitProbes(raw, opts.rowLen, lazy.syms, lazy.dists, lazy.bytePos, lazy.count) : null;
+  const rawSplits = findBlockSplits(lazy.syms, lazy.dists, lazy.count, opts.maxBlocks, false, initProbes);
 
   const blockRanges: Array<[number, number, number, number]> = [];
   for (let bi = 0; bi < rawSplits.length - 1; bi++) {
@@ -1085,18 +1302,58 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       opts.fullSublenLimit,
     );
 
-    if (opts.dualSeed) {
-      const opt2 = optimizeChunkWithSeed(
-        raw,
-        bStart,
-        bEnd,
-        null,
-        null,
-        Math.min(8, opts.iterations),
-        0x9e3779b9,
-        opts.fullSublenLimit,
-      );
-      if (opt2.bits < opt.bits) opt = opt2;
+    const numBasins = opts.basins ?? (opts.dualSeed ? 2 : 1);
+    if (numBasins >= 2 && opts.iterations >= 4) {
+      const scoutIters = numBasins >= 4 ? Math.min(3, opts.iterations) : Math.min(8, opts.iterations);
+      const scoutSub = numBasins >= 4 ? Math.min(opts.fullSublenLimit, 10) : opts.fullSublenLimit;
+      const candSeeds: Array<[Int32Array | null, Int32Array | null, number]> = [
+        [null, null, 0x9e3779b9],
+      ];
+      if (numBasins >= 4 && opts.iterations >= 8) {
+        const litHeavyF = new Int32Array(286);
+        const distHeavyF = new Int32Array(30);
+        litHeavyF[256] = 1;
+        for (let p = bStart; p < bEnd; p++) litHeavyF[raw[p]]++;
+        for (let s = 257; s < 286; s++) litHeavyF[s] = 1;
+        distHeavyF.fill(1);
+
+        const popLitF = initLitF.slice();
+        const popDistF = initDistF.slice();
+        const popW = Math.max(8, (bEnd - bStart) >> 10);
+        popLitF[LEN_TO_SYM[258]] += popW;
+        popDistF[DIST_TO_SYM[1]] += popW;
+        if (opts.bpp > 1) popDistF[DIST_TO_SYM[opts.bpp]] += popW;
+        for (let pi = 0; pi < probeDists.length; pi++) {
+          popDistF[DIST_TO_SYM[probeDists[pi]]] += popW;
+        }
+        candSeeds.push([litHeavyF, distHeavyF, 0x85ebca6b]);
+        candSeeds.push([popLitF, popDistF, 0xc2b2ae35]);
+      }
+
+      let bestAlt: ReturnType<typeof optimizeChunkWithSeed> | null = null;
+      for (let si = 0; si < candSeeds.length; si++) {
+        const [lf, df, seed] = candSeeds[si];
+        const sc = optimizeChunkWithSeed(raw, bStart, bEnd, lf, df, scoutIters, seed, scoutSub);
+        if (bestAlt === null || sc.bits < bestAlt.bits) bestAlt = sc;
+      }
+      if (bestAlt !== null) {
+        const scoutWon = bestAlt.bits < opt.bits;
+        if (scoutWon) opt = bestAlt;
+        if (numBasins >= 4 && (scoutWon || bestAlt.bits <= Math.floor(opt.bits * 1.0005))) {
+          const refIters = isSmall ? Math.min(8, opts.iterations) : Math.min(5, opts.iterations);
+          const ref = optimizeChunkWithSeed(
+            raw,
+            bStart,
+            bEnd,
+            bestAlt.litFreqs,
+            bestAlt.distFreqs,
+            refIters,
+            0,
+            opts.fullSublenLimit,
+          );
+          if (ref.bits < opt.bits) opt = ref;
+        }
+      }
     }
 
     optBlocks.push({ bStart, bEnd, ...opt });
@@ -1123,39 +1380,53 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     }
     allBytePos[totalOptSyms] = n;
 
-    const reSplits = findBlockSplits(allSyms, allDists, totalOptSyms, Math.max(opts.maxBlocks, 32), false);
-    let reTotalBits = 0;
-    const candBlocks: typeof optBlocks = [];
-    for (let bi = 0; bi < reSplits.length - 1; bi++) {
-      const l = reSplits[bi];
-      const r = reSplits[bi + 1];
-      const lf = new Int32Array(286);
-      const df = new Int32Array(30);
-      lf[256] = 1;
-      for (let i = l; i < r; i++) {
-        const s = allSyms[i];
-        const d = allDists[i];
-        if (d === 0) lf[s]++;
-        else {
-          lf[LEN_TO_SYM[s]]++;
-          df[DIST_TO_SYM[d]]++;
+    const useFineSplit = isSmall;
+    const reProbes = useFineSplit || opts.bottomUpSplit ? collectSplitProbes(raw, opts.rowLen, allSyms, allDists, allBytePos, totalOptSyms) : null;
+    const topSplits = findBlockSplits(allSyms, allDists, totalOptSyms, Math.max(opts.maxBlocks, 32), useFineSplit, useFineSplit ? reProbes : null);
+    const evalSplitsExact = (sp: number[]) => {
+      let tot = 0;
+      const blks: typeof optBlocks = [];
+      for (let bi = 0; bi < sp.length - 1; bi++) {
+        const l = sp[bi];
+        const r = sp[bi + 1];
+        const lf = new Int32Array(286);
+        const df = new Int32Array(30);
+        lf[256] = 1;
+        for (let i = l; i < r; i++) {
+          const s = allSyms[i];
+          const d = allDists[i];
+          if (d === 0) lf[s]++;
+          else {
+            lf[LEN_TO_SYM[s]]++;
+            df[DIST_TO_SYM[d]]++;
+          }
         }
+        const { dynBits } = selectBestDynamicTrees(lf, df);
+        const fixBits = measureFixedBlockBits(lf, df);
+        const bits = Math.min(dynBits, fixBits);
+        tot += bits;
+        blks.push({
+          bStart: allBytePos[l],
+          bEnd: allBytePos[r],
+          syms: allSyms.subarray(l, r),
+          dists: allDists.subarray(l, r),
+          count: r - l,
+          litFreqs: lf,
+          distFreqs: df,
+          bits,
+        });
       }
-      const { dynBits } = selectBestDynamicTrees(lf, df);
-      const fixBits = measureFixedBlockBits(lf, df);
-      const bits = Math.min(dynBits, fixBits);
-      reTotalBits += bits;
-      candBlocks.push({
-        bStart: allBytePos[l],
-        bEnd: allBytePos[r],
-        syms: allSyms.subarray(l, r),
-        dists: allDists.subarray(l, r),
-        count: r - l,
-        litFreqs: lf,
-        distFreqs: df,
-        bits,
-      });
+      return { tot, blks };
+    };
+    const topEval = evalSplitsExact(topSplits);
+    let chosen = topEval;
+    if (opts.bottomUpSplit !== false) {
+      const botSplits = findBlockSplitsBottomUp(allSyms, allDists, totalOptSyms, Math.max(opts.maxBlocks, 32), reProbes);
+      const botEval = evalSplitsExact(botSplits);
+      if (botEval.tot < topEval.tot) chosen = botEval;
     }
+    const reTotalBits = chosen.tot;
+    const candBlocks = chosen.blks;
     if (reTotalBits < origTotalBits) {
       finalBlocks = candBlocks;
     }
@@ -1164,14 +1435,11 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       const reOptBlocks: typeof optBlocks = [];
       let reOptBits = 0;
       let prevEnd = -1;
-      const reBt = Math.min(opts.btDepth, n <= 1000000 ? 512 : 160);
+      const reBt = Math.min(opts.btDepth, isSmall ? 256 : 160);
       for (let bi = 0; bi < finalBlocks.length; bi++) {
         const fb = finalBlocks[bi];
         const bLen = fb.bEnd - fb.bStart;
-        const matchOrig =
-          bi < optBlocks.length &&
-          optBlocks[bi].bStart === fb.bStart &&
-          optBlocks[bi].bEnd === fb.bEnd;
+        const matchOrig = optBlocks.some((ob) => ob.bStart === fb.bStart && ob.bEnd === fb.bEnd);
         if (matchOrig || bLen > CHUNK_CAP) {
           reOptBlocks.push(fb);
           reOptBits += fb.bits;

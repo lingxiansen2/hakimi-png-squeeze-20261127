@@ -497,12 +497,16 @@ function viterbiStrip(
   maxSnap = 8,
   bidirRefine = false,
   strategy = constants.Z_DEFAULT_STRATEGY,
+  bandFlip = false,
 ): Uint8Array {
   const numS = Math.ceil(height / stripRows);
-  const zOpts = { level, memLevel: 8, strategy };
+  const zOpts = { level, memLevel: 6, strategy };
   let states: Array<{ f: number; cost: number; filters: Uint8Array; raw: Uint8Array }> = [
     { f: -1, cost: 0, filters: new Uint8Array(numS), raw: new Uint8Array(height * rowLen) },
   ];
+
+  // For 1-row strips, test all 5 filters cleanly
+  const topFilters: Uint8Array | null = null;
 
   for (let s = 0; s < numS; s++) {
     const y0 = s * stripRows;
@@ -513,13 +517,32 @@ function viterbiStrip(
     for (let si = 0; si < states.length; si++) {
       const st = states[si];
       const before = st.raw.subarray(Math.max(0, off0 - 32768), off0);
-      for (let t = 0; t < 5; t++) {
-        const len =
-          deflateSync(
-            mats[t].subarray(off0, off1),
-            before.length === 0 ? zOpts : { ...zOpts, dictionary: before },
-          ).length + (st.f !== -1 && t !== st.f ? switchPen : 0);
-        cands.push({ st, f: t, cost: st.cost + len });
+      if (topFilters !== null) {
+        const f0 = topFilters[s * 3];
+        const f1 = topFilters[s * 3 + 1];
+        const f2 = topFilters[s * 3 + 2];
+        const tryList =
+          st.f !== -1 && st.f !== f0 && st.f !== f1 && st.f !== f2
+            ? [f0, f1, f2, st.f]
+            : [f0, f1, f2];
+        for (let ti = 0; ti < tryList.length; ti++) {
+          const t = tryList[ti];
+          const len =
+            deflateSync(
+              mats[t].subarray(off0, off1),
+              before.length === 0 ? zOpts : { ...zOpts, dictionary: before },
+            ).length + (st.f !== -1 && t !== st.f ? switchPen : 0);
+          cands.push({ st, f: t, cost: st.cost + len });
+        }
+      } else {
+        for (let t = 0; t < 5; t++) {
+          const len =
+            deflateSync(
+              mats[t].subarray(off0, off1),
+              before.length === 0 ? zOpts : { ...zOpts, dictionary: before },
+            ).length + (st.f !== -1 && t !== st.f ? switchPen : 0);
+          cands.push({ st, f: t, cost: st.cost + len });
+        }
       }
     }
     cands.sort((a, b) => a.cost - b.cost);
@@ -578,6 +601,46 @@ function viterbiStrip(
     }
   }
 
+  if (bandFlip && stripRows >= 2) {
+    let s0 = 0;
+    while (s0 < numS) {
+      let s1 = s0 + 1;
+      while (s1 < numS && filters[s1] === filters[s0]) s1++;
+      if (s1 - s0 <= 6) {
+        const y0 = s0 * stripRows;
+        const y1 = Math.min(height, s1 * stripRows);
+        const w0 = Math.max(0, y0 - stripRows);
+        const w1 = Math.min(height, y1 + stripRows);
+        const offW0 = w0 * rowLen;
+        const off0 = y0 * rowLen;
+        const off1 = y1 * rowLen;
+        const offW1 = w1 * rowLen;
+        const before = raw.subarray(Math.max(0, offW0 - 32768), offW0);
+        const tb = new Uint8Array(offW1 - offW0);
+        tb.set(raw.subarray(offW0, off0), 0);
+        tb.set(raw.subarray(off1, offW1), off1 - offW0);
+        let bf = filters[s0];
+        let bl = Infinity;
+        for (let t = 0; t < 5; t++) {
+          tb.set(mats[t].subarray(off0, off1), off0 - offW0);
+          const pen =
+            (s0 > 0 && t !== filters[s0 - 1] ? switchPen : 0) +
+            (s1 < numS && t !== filters[s1] ? switchPen : 0);
+          const l = deflateSync(tb, before.length === 0 ? zOpts : { ...zOpts, dictionary: before }).length + pen;
+          if (l < bl) {
+            bl = l;
+            bf = t;
+          }
+        }
+        if (bf !== filters[s0]) {
+          for (let s = s0; s < s1; s++) filters[s] = bf;
+          raw.set(mats[bf].subarray(off0, off1), off0);
+        }
+      }
+      s0 = s1;
+    }
+  }
+
   if (!refineBoundaries || stripRows < 2) return raw;
 
   const rowChoices = new Uint8Array(height);
@@ -626,8 +689,36 @@ function viterbiStrip(
   return assembleFromRowChoices(mats, rowChoices, height, rowLen);
 }
 
+function buildExactUp(mat0: Uint8Array, samples: Uint8Array, height: number, stride: number): Uint8Array | null {
+  const rowLen = stride + 1;
+  const out = mat0.slice();
+  let dupCount = 0;
+  for (let y = 1; y < height; y++) {
+    const a = y * stride;
+    const b = a - stride;
+    let same = true;
+    let zeros = 0;
+    for (let i = 0; i < stride; i++) {
+      const v = samples[a + i];
+      if (v !== samples[b + i]) {
+        same = false;
+        break;
+      }
+      if (v === 0) zeros++;
+    }
+    // Leave all-zero background rows as filter 0 so 0x00 runs stay contiguous across rows
+    if (same && zeros < stride) {
+      out[y * rowLen] = 2;
+      out.fill(0, y * rowLen + 1, (y + 1) * rowLen);
+      dupCount++;
+    }
+  }
+  return dupCount >= 4 ? out : null;
+}
+
 function generateVariants(
   mats: Uint8Array[],
+  samples: Uint8Array,
   width: number,
   height: number,
   bpp: number,
@@ -664,9 +755,10 @@ function generateVariants(
 
     if (mode === 'ct3-secondary') return out;
 
-    out.push({ name: 'r4p8', raw: viterbiStrip(mats, height, rowLen, 4, 8, true, 4, 2, 2, false), isStrip: true });
+    const exUp = buildExactUp(mats[0], samples, height, stride);
+    if (exUp !== null) out.push({ name: 'exactUp', raw: exUp, isStrip: false });
+    out.push({ name: 'r4p8', raw: viterbiStrip(mats, height, rowLen, 4, 8, true, 3, 1, 2, false), isStrip: true });
     out.push({ name: 'vs12p16', raw: viterbiStrip(mats, height, rowLen, 12, 16, true, 4, 1, 4, false), isStrip: true });
-    out.push({ name: 'vs18p24B', raw: viterbiStrip(mats, height, rowLen, 18, 24, true, 4, 2, 8, true), isStrip: true });
     return out;
   }
 
@@ -690,10 +782,11 @@ function generateVariants(
 
   // Multi-scale contextual filter selection tuned per image size & density
   if (rawPixels <= 1200000) {
-    const r1Beam = baseEstBytes > 60000 ? 2 : 1;
-    out.push({ name: 'r1p2', raw: viterbiStrip(mats, height, rowLen, 1, 2, false, 4, r1Beam, 0, false), isStrip: true });
-    if (baseEstBytes <= 80000) {
-      out.push({ name: 'vs36p72', raw: viterbiStrip(mats, height, rowLen, 36, 72, true, 4, 2, 8, false), isStrip: true });
+    if (baseEstBytes > 60000) {
+      out.push({ name: 'r1p2', raw: viterbiStrip(mats, height, rowLen, 1, 2, false, 4, 1, 0, false), isStrip: true });
+    } else {
+      const vs36 = viterbiStrip(mats, height, rowLen, 36, 72, true, 4, 2, 8, false);
+      out.push({ name: 'vs36p72', raw: vs36, isStrip: true });
     }
   } else if (rawPixels <= 3000000) {
     if (baseEstBytes > 300000) {
@@ -709,7 +802,7 @@ function generateVariants(
     } else if (baseEstBytes > 130000) {
       out.push({ name: 'vs28p36', raw: viterbiStrip(mats, height, rowLen, 28, 36, true, 6, 3, 4, false, constants.Z_FILTERED), isStrip: true });
     } else {
-      out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 5, 2, 8, false), isStrip: true });
+      out.push({ name: 'vs8p12', raw: viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false), isStrip: true });
     }
   }
 
@@ -786,7 +879,7 @@ export function screenCandidates(
               { name: '2', raw: mats[2], isStrip: false },
               { name: '4', raw: mats[4], isStrip: false },
             ]
-          : generateVariants(mats, width, height, form.bpp, mode, baseEst);
+          : generateVariants(mats, form.samples, width, height, form.bpp, mode, baseEst);
     }
     const seenHash = new Set<number>();
     const formEntries: typeof prePool = [];
@@ -797,7 +890,7 @@ export function screenCandidates(
       if (seenHash.has(sig)) continue;
       seenHash.add(sig);
 
-      const usedScreen = form.colourType === 3 || v.isStrip;
+      const usedScreen = v.isStrip || v.name === 'exactUp';
       const z = !usedScreen && v.name === '4' && cachedZ4 !== null ? cachedZ4 : deflateSync(v.raw, usedScreen ? SCREEN_OPTS : FAST_OPTS);
       formEntries.push({
         form,
@@ -864,6 +957,13 @@ export function screenCandidates(
     if (cntIdx > 0 && pool[cntIdx].bestTotalBytes <= Math.floor(pool[0].bestTotalBytes * 1.003)) {
       const [cntCand] = pool.splice(cntIdx, 1);
       pool.unshift(cntCand);
+    }
+  }
+  if (pool.length > 1 && pool[0].form.colourType === 0 && pool[0].filterName === '0') {
+    const s36Idx = pool.findIndex((c) => c.form.colourType === 0 && c.filterName === 'vs36p72');
+    if (s36Idx > 0 && pool[s36Idx].bestTotalBytes <= Math.floor(pool[0].bestTotalBytes * 1.015)) {
+      const [s36Cand] = pool.splice(s36Idx, 1);
+      pool[0] = s36Cand;
     }
   }
   return pool;

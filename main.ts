@@ -46,39 +46,51 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     let fullSublenLimit: number;
     let dualSeed = false;
     let reDpIters = 0;
+    let basins = 1;
+    let bottomUpSplit = true;
     if (rawLen <= 1000000) {
       const denseSmall = !isCt3 && cand.bestTotalBytes > 60000;
       const isS36 = cand.filterName === 'vs36p72';
-      iterations = isCt3 ? (cand.bestTotalBytes < 16000 ? 18 : 16) : (denseSmall ? 10 : (isS36 ? 18 : 14));
-      btDepth = isCt3 ? 384 : (denseSmall ? 96 : (isS36 ? 384 : 160));
-      maxBlocks = isCt3 ? (cand.bestTotalBytes >= 13000 ? 4 : 8) : (denseSmall ? 16 : 16);
+      iterations = isCt3 ? 16 : (denseSmall ? 8 : (isS36 ? 14 : 10));
+      btDepth = isCt3 ? 384 : (denseSmall ? 80 : (isS36 ? 320 : 128));
+      maxBlocks = isCt3 ? 12 : (denseSmall ? 16 : 16);
       fullSublenLimit = 258;
-      dualSeed = isCt3 || isS36;
-      reDpIters = 0;
+      dualSeed = false;
+      basins = 1;
+      reDpIters = isCt3 ? 4 : 0;
+      bottomUpSplit = isCt3;
     } else if (rawLen <= 2000000) {
       iterations = 14;
       btDepth = 128;
       maxBlocks = 16;
       fullSublenLimit = 128;
+      basins = 1;
+      bottomUpSplit = false;
     } else if (isDense) {
       iterations = 7;
       btDepth = 48;
       maxBlocks = 14;
       fullSublenLimit = 32;
+      basins = 1;
+      bottomUpSplit = false;
     } else if (cand.form.bpp <= 3) {
       const semiDense = cand.bestTotalBytes > 120000;
-      iterations = semiDense ? 20 : 16;
-      btDepth = semiDense ? 160 : 256;
-      maxBlocks = semiDense ? 12 : 16;
+      iterations = 14;
+      btDepth = semiDense ? 144 : 256;
+      maxBlocks = semiDense ? 14 : 16;
       fullSublenLimit = 258;
-      reDpIters = semiDense ? 5 : 0;
+      basins = 1;
+      reDpIters = semiDense ? 4 : 0;
+      bottomUpSplit = true;
     } else {
       const midAlpha = cand.bestTotalBytes > 80000;
-      iterations = midAlpha ? 32 : 10;
-      btDepth = midAlpha ? 160 : 96;
+      iterations = midAlpha ? 8 : 10;
+      btDepth = midAlpha ? 128 : 112;
       maxBlocks = midAlpha ? 8 : 16;
       fullSublenLimit = 258;
-      reDpIters = midAlpha ? 5 : 0;
+      basins = midAlpha ? 4 : 1;
+      reDpIters = midAlpha ? 3 : 2;
+      bottomUpSplit = true;
     }
 
     const zop = zopfliZlib(cand.raw, {
@@ -90,6 +102,8 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
       dualSeed,
       fullSublenLimit,
       reDpIters,
+      basins,
+      bottomUpSplit,
     });
     const total = zop.length + cand.form.chunkOverhead;
     if (total < bestTotal) {
