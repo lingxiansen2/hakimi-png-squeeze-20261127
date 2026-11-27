@@ -384,7 +384,7 @@ function measureBlockBits(
   return bits;
 }
 
-function measureFixedBlockBits(litFreqs: Int32Array, distFreqs: Int32Array): number {
+export function measureFixedBlockBits(litFreqs: Int32Array, distFreqs: Int32Array): number {
   let bits = 3;
   for (let i = 0; i < 286; i++) {
     const f = litFreqs[i];
@@ -429,7 +429,16 @@ function optimizeHuffmanForRle(freqs: Int32Array, n: number, tol: number): Int32
   return out;
 }
 
-function selectBestDynamicTrees(litFreqs: Int32Array, distFreqs: Int32Array): {
+export function fastDynamicBlockBits(litFreqs: Int32Array, distFreqs: Int32Array): number {
+  const ll = huffmanLengths(litFreqs, 286, 15);
+  const dl = huffmanLengths(distFreqs, 30, 15);
+  const hdr = prepareDynamicHeader(ll, dl);
+  const dyn = measureBlockBits(litFreqs, distFreqs, ll, dl, hdr.headerBits);
+  const fix = measureFixedBlockBits(litFreqs, distFreqs);
+  return dyn < fix ? dyn : fix;
+}
+
+export function selectBestDynamicTrees(litFreqs: Int32Array, distFreqs: Int32Array): {
   litLens: Uint8Array;
   distLens: Uint8Array;
   hdr: ReturnType<typeof prepareDynamicHeader>;
@@ -582,7 +591,7 @@ function computeStepRle(raw: Uint8Array, step: number): Uint16Array {
 const BUCKET_LENS = Uint16Array.of(
   10, 12, 14, 16, 20, 26, 34, 44, 58, 76, 102, 134, 178, 226, 257, 258,
 );
-const wasmEngine = new WasmDeflateEngine(LEN_TO_SYM, LEN_TO_EBITS, DIST_TO_SYM, DIST_TO_EBITS, BUCKET_LENS);
+export const wasmEngine = new WasmDeflateEngine(LEN_TO_SYM, LEN_TO_EBITS, DIST_TO_SYM, DIST_TO_EBITS, BUCKET_LENS);
 
 const lzHead = new Int32Array(1 << 17);
 const lzPrev = new Int32Array(32768);
@@ -1589,17 +1598,18 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     const numBasinsRaw = opts.basins ?? (opts.dualSeed ? 2 : 1);
     const numBasins = numBasinsRaw >= 3 && chunkLits * 12 < (sEnd - sStart) ? 1 : numBasinsRaw;
     const rmqLast = opts.rmqLastIters ?? 999;
+    const useMultiScout = numBasins >= 3 && opts.iterations >= 4;
     let opt = optimizeChunkWithSeed(
       raw,
       bStart,
       bEnd,
       initLitF,
       initDistF,
-      opts.iterations,
+      useMultiScout ? Math.min(3, opts.iterations) : opts.iterations,
       0,
-      opts.fullSublenLimit,
+      useMultiScout ? Math.min(opts.fullSublenLimit, 10) : opts.fullSublenLimit,
       false,
-      numBasins >= 3 ? 2 : rmqLast,
+      useMultiScout ? 1 : rmqLast,
     );
 
     if (numBasins >= 2 && opts.iterations >= 4) {
@@ -1627,14 +1637,14 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       if (bestAlt !== null) {
         const scoutWon = bestAlt.bits < opt.bits;
         if (scoutWon) opt = bestAlt;
-        if (numBasins >= 3 && (scoutWon || bestAlt.bits <= Math.floor(opt.bits * 1.0005))) {
+        if (numBasins >= 3) {
           const refIters = isSmall ? Math.min(8, opts.iterations) : Math.min(5, opts.iterations);
           const ref = optimizeChunkWithSeed(
             raw,
             bStart,
             bEnd,
-            bestAlt.litFreqs,
-            bestAlt.distFreqs,
+            opt.litFreqs,
+            opt.distFreqs,
             refIters,
             0,
             opts.fullSublenLimit,
@@ -1642,6 +1652,21 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
             rmqLast,
           );
           if (ref.bits < opt.bits) opt = ref;
+          if (!scoutWon && bestAlt.bits <= Math.floor(opt.bits * 1.0005)) {
+            const ref2 = optimizeChunkWithSeed(
+              raw,
+              bStart,
+              bEnd,
+              bestAlt.litFreqs,
+              bestAlt.distFreqs,
+              Math.min(3, refIters),
+              0,
+              opts.fullSublenLimit,
+              false,
+              rmqLast,
+            );
+            if (ref2.bits < opt.bits) opt = ref2;
+          }
         }
       }
     }
@@ -1726,6 +1751,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     if (reTotalBits < origTotalBits) {
       finalBlocks = candBlocks;
     }
+    let reOptImproved = false;
     if ((opts.reDpIters ?? 0) > 0 && finalBlocks.length > 1) {
       const reIters = opts.reDpIters!;
       const reOptBlocks: typeof optBlocks = [];
@@ -1836,9 +1862,10 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       }
       if (reOptBits < (reTotalBits < origTotalBits ? reTotalBits : origTotalBits)) {
         finalBlocks = reOptBlocks;
+        reOptImproved = true;
       }
     }
-    if (finalBlocks.length > 1) {
+    if (finalBlocks.length > 1 && reOptImproved) {
       let curBestBits = 0;
       let reSymCount = 0;
       const curSymSplits = [0];

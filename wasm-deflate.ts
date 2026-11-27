@@ -252,17 +252,25 @@ const LOG2_PTR = SYM_ROW_PTR + 40; // u8[33]
 const RMQ_PAIR_PTR = (LOG2_PTR + 36 + 7) & ~7; // u64[5 * 512] = 20,480 B ((cost<<32)|pos)
 const RAW_BASE_PTR = (RMQ_PAIR_PTR + 5 * 512 * 8 + 7) & ~7; // dynamic stream region starts here
 
+// Aliased lzRow buffers inside BT_HEAD_PTR (4MB, idle during filter selection)
+const LZ_LH3_PTR = BT_HEAD_PTR; // i32[16384] = 65,536 B (intra-window 3-byte hash heads)
+const LZ_LP3_PTR = BT_HEAD_PTR + 65536; // i32[262144] = 1,048,576 B
+const LZ_LIT_FREQ_PTR = BT_HEAD_PTR + 1114112; // i32[286] = 1,144 B
+const LZ_DIST_FREQ_PTR = LZ_LIT_FREQ_PTR + 1144; // i32[30] = 120 B
+
 /**
  * Compile the WASM module once at import time (< 2ms).
  */
 function buildWasmModule(): WebAssembly.Module {
   // Signatures:
-  // type 0: resetHead() -> void
-  // type 1: warmAndFindMatchesBT3(rawPtr, rle1Ptr, rleBppPtr, n, bpp, warmStart, bStart, bEnd, maxDepth, numProbes) -> i32 mCount
+  // type 0: resetHead() / lzRowReset() -> void
+  // type 1: warmAndFindMatchesBT3(...) -> i32 mCount
   // type 2: prepareRun258(B) -> void
-  // type 3: optimizeChunkDP(rawPtr, bStart, B, minLitCostU32, useRmq, numBuckets) -> void
+  // type 3: optimizeChunkDP(...) -> void
+  // type 4: lzRowCommit(bufPtr, fromPos, toPos) -> void
+  // type 5: lzRowScore(bufPtr, basePos, scoreStart, scoreEnd, bpp, numProbes, chainDepth, useCosts) -> void
   const typePayload: number[] = [];
-  pushUleb(typePayload, 4);
+  pushUleb(typePayload, 6);
   // type 0
   typePayload.push(0x60, 0, 0);
   // type 1: 10 i32 -> 1 i32
@@ -271,6 +279,10 @@ function buildWasmModule(): WebAssembly.Module {
   typePayload.push(0x60, 1, VAL_I32, 0);
   // type 3: 6 i32 -> 0
   typePayload.push(0x60, 6, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, 0);
+  // type 4: 3 i32 -> 0
+  typePayload.push(0x60, 3, VAL_I32, VAL_I32, VAL_I32, 0);
+  // type 5: 8 i32 -> 0
+  typePayload.push(0x60, 8, ...Array(8).fill(VAL_I32), 0);
 
   // Import env.mem (memory min 400 pages = 25.6MB, no max)
   const importPayload: number[] = [];
@@ -281,11 +293,11 @@ function buildWasmModule(): WebAssembly.Module {
   pushUleb(importPayload, 400);
 
   const funcPayload: number[] = [];
-  pushUleb(funcPayload, 4);
-  funcPayload.push(0, 1, 2, 3);
+  pushUleb(funcPayload, 7);
+  funcPayload.push(0, 1, 2, 3, 0, 4, 5);
 
   const exportPayload: number[] = [];
-  pushUleb(exportPayload, 4);
+  pushUleb(exportPayload, 7);
   pushStr(exportPayload, 'resetHead');
   exportPayload.push(0x00, 0);
   pushStr(exportPayload, 'findMatches');
@@ -294,6 +306,12 @@ function buildWasmModule(): WebAssembly.Module {
   exportPayload.push(0x00, 2);
   pushStr(exportPayload, 'optimizeDP');
   exportPayload.push(0x00, 3);
+  pushStr(exportPayload, 'lzRowReset');
+  exportPayload.push(0x00, 4);
+  pushStr(exportPayload, 'lzRowCommit');
+  exportPayload.push(0x00, 5);
+  pushStr(exportPayload, 'lzRowScore');
+  exportPayload.push(0x00, 6);
 
   // ---- Function 0: resetHead() ----
   const f0 = new CodeEmit();
@@ -1630,6 +1648,419 @@ function buildWasmModule(): WebAssembly.Module {
     });
   }
 
+  // ---- Function 4: lzRowReset() ----
+  const f4 = new CodeEmit();
+  {
+    const i = 0;
+    f4.i32(0); f4.set(i);
+    f4.block(() => {
+      f4.loop(() => {
+        f4.get(i); f4.i32(65536 * 4); f4.op(OP.i32_ge_u); f4.brIf(1);
+        f4.get(i); f4.i32(-1); f4.store32(HC3_HEAD_PTR);
+        f4.get(i); f4.i32(4); f4.op(OP.i32_add); f4.set(i);
+        f4.br(0);
+      });
+    });
+  }
+
+  // ---- Function 5: lzRowCommit(bufPtr, fromPos, toPos) ----
+  const f5 = new CodeEmit();
+  {
+    const bufPtr = 0, fromPos = 1, toPos = 2;
+    const p = 3, lim = 4, b0 = 5, b1 = 6, b2 = 7, h = 8, slot = 9;
+    f5.get(toPos); f5.i32(2); f5.op(OP.i32_sub); f5.set(lim);
+    f5.get(fromPos); f5.i32(2); f5.op(OP.i32_sub); f5.tee(p);
+    f5.i32(0); f5.op(OP.i32_lt_s);
+    f5.if_(() => { f5.i32(0); f5.set(p); });
+    f5.block(() => {
+      f5.loop(() => {
+        f5.get(p); f5.get(lim); f5.op(OP.i32_ge_s); f5.brIf(1);
+        f5.get(bufPtr); f5.get(p); f5.op(OP.i32_add); f5.load8u(0); f5.set(b0);
+        f5.get(bufPtr); f5.get(p); f5.op(OP.i32_add); f5.load8u(1); f5.set(b1);
+        f5.get(bufPtr); f5.get(p); f5.op(OP.i32_add); f5.load8u(2); f5.set(b2);
+
+        f5.get(p); f5.i32(32767); f5.op(OP.i32_and); f5.i32(2); f5.op(OP.i32_shl); f5.set(slot);
+
+        f5.get(b0); f5.i32(14); f5.op(OP.i32_shl);
+        f5.get(b1); f5.i32(7); f5.op(OP.i32_shl); f5.op(OP.i32_xor);
+        f5.get(b2); f5.op(OP.i32_xor);
+        f5.i32(-1640531527); f5.op(OP.i32_mul);
+        f5.i32(16); f5.op(OP.i32_shr_u);
+        f5.i32(2); f5.op(OP.i32_shl); f5.set(h);
+        f5.get(slot); f5.get(h); f5.load32(HC3_HEAD_PTR); f5.store32(HC3_PREV_PTR);
+        f5.get(h); f5.get(p); f5.store32(HC3_HEAD_PTR);
+
+        f5.get(p); f5.i32(1); f5.op(OP.i32_add); f5.set(p);
+        f5.br(0);
+      });
+    });
+  }
+
+  // ---- Function 6: lzRowScore(bufPtr, basePos, scoreStart, scoreEnd, bpp, numProbes, chainDepth, useCosts) ----
+  const f6 = new CodeEmit();
+  {
+    const bufPtr = 0, basePos = 1, scoreStart = 2, scoreEnd = 3;
+    const bpp = 4, numProbes = 5, chainDepth = 6, useCosts = 7;
+    const p = 8, maxLen = 9, minPos = 10, bestL = 11, bestD = 12;
+    const b0 = 13, b1 = 14, b2 = 15, cur = 16, l = 17;
+    const steps = 18, h = 19, pi = 20, pd = 21;
+    const q = 22, qEnd = 23, mCost = 24, litSum = 25, k = 26;
+
+    const bufAt = (idxExpr: () => void) => {
+      f6.get(bufPtr);
+      idxExpr();
+      f6.op(OP.i32_add);
+      f6.load8u(0);
+    };
+
+    const emitLiteral = (symExpr: () => void) => {
+      symExpr();
+      f6.i32(2); f6.op(OP.i32_shl);
+      f6.tee(k);
+      f6.get(k); f6.load32(LZ_LIT_FREQ_PTR); f6.i32(1); f6.op(OP.i32_add);
+      f6.store32(LZ_LIT_FREQ_PTR);
+    };
+
+    const emitMatchFreq = (lenLocal: number, distLocal: number) => {
+      f6.get(lenLocal); f6.i32(1); f6.op(OP.i32_shl); f6.load16u(LEN_TO_SYM_PTR);
+      f6.i32(2); f6.op(OP.i32_shl); f6.tee(k);
+      f6.get(k); f6.load32(LZ_LIT_FREQ_PTR); f6.i32(1); f6.op(OP.i32_add);
+      f6.store32(LZ_LIT_FREQ_PTR);
+
+      f6.get(distLocal); f6.load8u(DIST_TO_SYM_PTR);
+      f6.i32(2); f6.op(OP.i32_shl); f6.tee(k);
+      f6.get(k); f6.load32(LZ_DIST_FREQ_PTR); f6.i32(1); f6.op(OP.i32_add);
+      f6.store32(LZ_DIST_FREQ_PTR);
+    };
+
+    const insLocalAt = (posExpr: () => void) => {
+      posExpr(); f6.set(q);
+      f6.get(q); f6.get(basePos); f6.op(OP.i32_ge_s);
+      f6.if_(() => {
+        f6.get(q); f6.i32(2); f6.op(OP.i32_add); f6.get(scoreEnd); f6.op(OP.i32_lt_s);
+        f6.if_(() => {
+          bufAt(() => f6.get(q)); f6.i32(14); f6.op(OP.i32_shl);
+          bufAt(() => { f6.get(q); f6.i32(1); f6.op(OP.i32_add); }); f6.i32(7); f6.op(OP.i32_shl); f6.op(OP.i32_xor);
+          bufAt(() => { f6.get(q); f6.i32(2); f6.op(OP.i32_add); }); f6.op(OP.i32_xor);
+          f6.i32(-1640531527); f6.op(OP.i32_mul);
+          f6.i32(18); f6.op(OP.i32_shr_u);
+          f6.i32(2); f6.op(OP.i32_shl); f6.set(h);
+          f6.get(q); f6.get(basePos); f6.op(OP.i32_sub); f6.i32(2); f6.op(OP.i32_shl);
+          f6.get(h); f6.load32(LZ_LH3_PTR);
+          f6.store32(LZ_LP3_PTR);
+          f6.get(h); f6.get(q); f6.store32(LZ_LH3_PTR);
+        });
+      });
+    };
+
+    // Zero lit/dist freqs & init LH3
+    f6.i32(0); f6.set(k);
+    f6.block(() => {
+      f6.loop(() => {
+        f6.get(k); f6.i32(286 * 4); f6.op(OP.i32_ge_u); f6.brIf(1);
+        f6.get(k); f6.i32(0); f6.store32(LZ_LIT_FREQ_PTR);
+        f6.get(k); f6.i32(4); f6.op(OP.i32_add); f6.set(k);
+        f6.br(0);
+      });
+    });
+    f6.i32(256 * 4); f6.i32(1); f6.store32(LZ_LIT_FREQ_PTR);
+    f6.i32(0); f6.set(k);
+    f6.block(() => {
+      f6.loop(() => {
+        f6.get(k); f6.i32(30 * 4); f6.op(OP.i32_ge_u); f6.brIf(1);
+        f6.get(k); f6.i32(0); f6.store32(LZ_DIST_FREQ_PTR);
+        f6.get(k); f6.i32(4); f6.op(OP.i32_add); f6.set(k);
+        f6.br(0);
+      });
+    });
+    f6.i32(0); f6.set(k);
+    f6.block(() => {
+      f6.loop(() => {
+        f6.get(k); f6.i32(16384 * 4); f6.op(OP.i32_ge_u); f6.brIf(1);
+        f6.get(k); f6.i32(-1); f6.store32(LZ_LH3_PTR);
+        f6.get(k); f6.i32(4); f6.op(OP.i32_add); f6.set(k);
+        f6.br(0);
+      });
+    });
+
+    f6.get(scoreStart); f6.set(p);
+
+    f6.block(() => {
+      f6.loop(() => {
+        f6.get(p); f6.get(scoreEnd); f6.op(OP.i32_ge_s); f6.brIf(1);
+
+        f6.get(scoreEnd); f6.get(p); f6.op(OP.i32_sub); f6.tee(maxLen);
+        f6.i32(258); f6.op(OP.i32_gt_s);
+        f6.if_(() => { f6.i32(258); f6.set(maxLen); });
+
+        f6.get(p); f6.i32(32767); f6.op(OP.i32_sub); f6.tee(minPos);
+        f6.i32(0); f6.op(OP.i32_lt_s);
+        f6.if_(() => { f6.i32(0); f6.set(minPos); });
+
+        f6.i32(0); f6.set(bestL);
+        f6.i32(0); f6.set(bestD);
+
+        f6.get(maxLen); f6.i32(3); f6.op(OP.i32_ge_s);
+        f6.if_(() => {
+          bufAt(() => f6.get(p)); f6.set(b0);
+          bufAt(() => { f6.get(p); f6.i32(1); f6.op(OP.i32_add); }); f6.set(b1);
+          bufAt(() => { f6.get(p); f6.i32(2); f6.op(OP.i32_add); }); f6.set(b2);
+
+          // 1) dist=1 check
+          f6.get(p); f6.i32(1); f6.op(OP.i32_ge_s);
+          f6.if_(() => {
+            bufAt(() => { f6.get(p); f6.i32(1); f6.op(OP.i32_sub); }); f6.get(b0); f6.op(OP.i32_eq);
+            f6.if_(() => {
+              f6.get(b1); f6.get(b0); f6.op(OP.i32_eq);
+              f6.if_(() => {
+                f6.get(b2); f6.get(b0); f6.op(OP.i32_eq);
+                f6.if_(() => {
+                  f6.i32(3); f6.set(l);
+                  f6.block(() => {
+                    f6.loop(() => {
+                      f6.get(l); f6.get(maxLen); f6.op(OP.i32_ge_s); f6.brIf(1);
+                      bufAt(() => { f6.get(p); f6.get(l); f6.op(OP.i32_add); }); f6.get(b0); f6.op(OP.i32_ne); f6.brIf(1);
+                      f6.get(l); f6.i32(1); f6.op(OP.i32_add); f6.set(l);
+                      f6.br(0);
+                    });
+                  });
+                  f6.get(l); f6.set(bestL);
+                  f6.i32(1); f6.set(bestD);
+                });
+              });
+            });
+          });
+
+          // 2) dist=bpp check
+          f6.get(bestL); f6.get(maxLen); f6.op(OP.i32_lt_s);
+          f6.get(bpp); f6.i32(1); f6.op(OP.i32_gt_s); f6.op(OP.i32_and);
+          f6.get(p); f6.get(bpp); f6.op(OP.i32_ge_s); f6.op(OP.i32_and);
+          f6.if_(() => {
+            f6.get(p); f6.get(bpp); f6.op(OP.i32_sub); f6.set(cur);
+            bufAt(() => f6.get(cur)); f6.get(b0); f6.op(OP.i32_eq);
+            f6.if_(() => {
+              bufAt(() => { f6.get(cur); f6.i32(1); f6.op(OP.i32_add); }); f6.get(b1); f6.op(OP.i32_eq);
+              f6.if_(() => {
+                bufAt(() => { f6.get(cur); f6.i32(2); f6.op(OP.i32_add); }); f6.get(b2); f6.op(OP.i32_eq);
+                f6.if_(() => {
+                  f6.i32(3); f6.set(l);
+                  f6.block(() => {
+                    f6.loop(() => {
+                      f6.get(l); f6.get(maxLen); f6.op(OP.i32_ge_s); f6.brIf(1);
+                      bufAt(() => { f6.get(cur); f6.get(l); f6.op(OP.i32_add); });
+                      bufAt(() => { f6.get(p); f6.get(l); f6.op(OP.i32_add); });
+                      f6.op(OP.i32_ne); f6.brIf(1);
+                      f6.get(l); f6.i32(1); f6.op(OP.i32_add); f6.set(l);
+                      f6.br(0);
+                    });
+                  });
+                  f6.get(l); f6.get(bestL); f6.op(OP.i32_gt_s);
+                  f6.if_(() => { f6.get(l); f6.set(bestL); f6.get(bpp); f6.set(bestD); });
+                });
+              });
+            });
+          });
+
+          // 3) Intra-window LH3 (closest matches >= basePos)
+          f6.get(b0); f6.i32(14); f6.op(OP.i32_shl);
+          f6.get(b1); f6.i32(7); f6.op(OP.i32_shl); f6.op(OP.i32_xor);
+          f6.get(b2); f6.op(OP.i32_xor);
+          f6.i32(-1640531527); f6.op(OP.i32_mul);
+          f6.set(h);
+          f6.get(bestL); f6.get(maxLen); f6.op(OP.i32_lt_s);
+          f6.get(p); f6.get(basePos); f6.op(OP.i32_gt_s); f6.op(OP.i32_and);
+          f6.if_(() => {
+            f6.get(h); f6.i32(18); f6.op(OP.i32_shr_u); f6.i32(2); f6.op(OP.i32_shl);
+            f6.load32(LZ_LH3_PTR); f6.set(cur);
+            f6.i32(0); f6.set(steps);
+            f6.block(() => {
+              f6.loop(() => {
+                f6.get(cur); f6.get(basePos); f6.op(OP.i32_lt_s); f6.brIf(1);
+                f6.get(steps); f6.get(chainDepth); f6.op(OP.i32_ge_s); f6.brIf(1);
+                f6.get(steps); f6.i32(1); f6.op(OP.i32_add); f6.set(steps);
+                bufAt(() => f6.get(cur)); f6.get(b0); f6.op(OP.i32_eq);
+                f6.if_(() => {
+                  bufAt(() => { f6.get(cur); f6.i32(1); f6.op(OP.i32_add); }); f6.get(b1); f6.op(OP.i32_eq);
+                  f6.if_(() => {
+                    bufAt(() => { f6.get(cur); f6.i32(2); f6.op(OP.i32_add); }); f6.get(b2); f6.op(OP.i32_eq);
+                    f6.if_(() => {
+                      f6.i32(3); f6.set(l);
+                      f6.block(() => {
+                        f6.loop(() => {
+                          f6.get(l); f6.get(maxLen); f6.op(OP.i32_ge_s); f6.brIf(1);
+                          bufAt(() => { f6.get(cur); f6.get(l); f6.op(OP.i32_add); });
+                          bufAt(() => { f6.get(p); f6.get(l); f6.op(OP.i32_add); });
+                          f6.op(OP.i32_ne); f6.brIf(1);
+                          f6.get(l); f6.i32(1); f6.op(OP.i32_add); f6.set(l);
+                          f6.br(0);
+                        });
+                      });
+                      f6.get(l); f6.get(bestL); f6.op(OP.i32_gt_s);
+                      f6.if_(() => {
+                        f6.get(l); f6.set(bestL);
+                        f6.get(p); f6.get(cur); f6.op(OP.i32_sub); f6.set(bestD);
+                      });
+                    });
+                  });
+                });
+                f6.get(bestL); f6.get(maxLen); f6.op(OP.i32_eq); f6.brIf(1);
+                f6.get(cur); f6.get(basePos); f6.op(OP.i32_sub); f6.i32(2); f6.op(OP.i32_shl);
+                f6.load32(LZ_LP3_PTR); f6.set(cur);
+                f6.br(0);
+              });
+            });
+          });
+
+          // 4) probeDists check
+          f6.get(bestL); f6.get(maxLen); f6.op(OP.i32_lt_s);
+          f6.if_(() => {
+            f6.i32(0); f6.set(pi);
+            f6.block(() => {
+              f6.loop(() => {
+                f6.get(pi); f6.get(numProbes); f6.op(OP.i32_ge_s); f6.brIf(1);
+                f6.get(pi); f6.i32(2); f6.op(OP.i32_shl); f6.load32(PROBE_PTR); f6.set(pd);
+                f6.get(p); f6.get(pd); f6.op(OP.i32_sub); f6.tee(cur);
+                f6.get(minPos); f6.op(OP.i32_ge_s);
+                f6.if_(() => {
+                  bufAt(() => f6.get(cur)); f6.get(b0); f6.op(OP.i32_eq);
+                  f6.if_(() => {
+                    bufAt(() => { f6.get(cur); f6.i32(1); f6.op(OP.i32_add); }); f6.get(b1); f6.op(OP.i32_eq);
+                    f6.if_(() => {
+                      bufAt(() => { f6.get(cur); f6.i32(2); f6.op(OP.i32_add); }); f6.get(b2); f6.op(OP.i32_eq);
+                      f6.if_(() => {
+                        f6.i32(3); f6.set(l);
+                        f6.block(() => {
+                          f6.loop(() => {
+                            f6.get(l); f6.get(maxLen); f6.op(OP.i32_ge_s); f6.brIf(1);
+                            bufAt(() => { f6.get(cur); f6.get(l); f6.op(OP.i32_add); });
+                            bufAt(() => { f6.get(p); f6.get(l); f6.op(OP.i32_add); });
+                            f6.op(OP.i32_ne); f6.brIf(1);
+                            f6.get(l); f6.i32(1); f6.op(OP.i32_add); f6.set(l);
+                            f6.br(0);
+                          });
+                        });
+                        f6.get(l); f6.get(bestL); f6.op(OP.i32_gt_s);
+                        f6.get(l); f6.get(bestL); f6.op(OP.i32_eq); f6.get(pd); f6.get(bestD); f6.op(OP.i32_lt_s); f6.op(OP.i32_and);
+                        f6.op(OP.i32_or);
+                        f6.if_(() => { f6.get(l); f6.set(bestL); f6.get(pd); f6.set(bestD); });
+                      });
+                    });
+                  });
+                });
+                f6.get(pi); f6.i32(1); f6.op(OP.i32_add); f6.set(pi);
+                f6.br(0);
+              });
+            });
+          });
+
+          // 5) Committed 3-byte HC3
+          f6.get(bestL); f6.get(maxLen); f6.op(OP.i32_lt_s);
+          f6.if_(() => {
+            f6.get(h); f6.i32(16); f6.op(OP.i32_shr_u); f6.i32(2); f6.op(OP.i32_shl);
+            f6.load32(HC3_HEAD_PTR); f6.set(cur);
+            f6.i32(0); f6.set(steps);
+            f6.block(() => {
+              f6.loop(() => {
+                f6.get(cur); f6.get(minPos); f6.op(OP.i32_lt_s); f6.brIf(1);
+                f6.get(steps); f6.get(chainDepth); f6.op(OP.i32_ge_s); f6.brIf(1);
+                f6.get(steps); f6.i32(1); f6.op(OP.i32_add); f6.set(steps);
+                f6.get(cur); f6.get(p); f6.op(OP.i32_lt_s);
+                f6.if_(() => {
+                  bufAt(() => f6.get(cur)); f6.get(b0); f6.op(OP.i32_eq);
+                  f6.if_(() => {
+                    bufAt(() => { f6.get(cur); f6.i32(1); f6.op(OP.i32_add); }); f6.get(b1); f6.op(OP.i32_eq);
+                    f6.if_(() => {
+                      bufAt(() => { f6.get(cur); f6.i32(2); f6.op(OP.i32_add); }); f6.get(b2); f6.op(OP.i32_eq);
+                      f6.if_(() => {
+                        f6.i32(3); f6.set(l);
+                        f6.block(() => {
+                          f6.loop(() => {
+                            f6.get(l); f6.get(maxLen); f6.op(OP.i32_ge_s); f6.brIf(1);
+                            bufAt(() => { f6.get(cur); f6.get(l); f6.op(OP.i32_add); });
+                            bufAt(() => { f6.get(p); f6.get(l); f6.op(OP.i32_add); });
+                            f6.op(OP.i32_ne); f6.brIf(1);
+                            f6.get(l); f6.i32(1); f6.op(OP.i32_add); f6.set(l);
+                            f6.br(0);
+                          });
+                        });
+                        f6.get(l); f6.get(bestL); f6.op(OP.i32_gt_s);
+                        f6.get(l); f6.get(bestL); f6.op(OP.i32_eq); f6.get(p); f6.get(cur); f6.op(OP.i32_sub); f6.get(bestD); f6.op(OP.i32_lt_s); f6.op(OP.i32_and);
+                        f6.op(OP.i32_or);
+                        f6.if_(() => {
+                          f6.get(l); f6.set(bestL);
+                          f6.get(p); f6.get(cur); f6.op(OP.i32_sub); f6.set(bestD);
+                        });
+                      });
+                    });
+                  });
+                });
+                f6.get(bestL); f6.get(maxLen); f6.op(OP.i32_eq); f6.brIf(1);
+                f6.get(cur); f6.i32(32767); f6.op(OP.i32_and); f6.i32(2); f6.op(OP.i32_shl);
+                f6.load32(HC3_PREV_PTR); f6.set(cur);
+                f6.br(0);
+              });
+            });
+          });
+
+          // Optional cost profitability check for short matches (bestL 3..5)
+          f6.get(useCosts); f6.i32(0); f6.op(OP.i32_ne);
+          f6.get(bestL); f6.i32(3); f6.op(OP.i32_ge_s); f6.op(OP.i32_and);
+          f6.get(bestL); f6.i32(5); f6.op(OP.i32_le_s); f6.op(OP.i32_and);
+          f6.if_(() => {
+            f6.get(bestL); f6.i32(2); f6.op(OP.i32_shl); f6.load32(LEN_COST_PTR);
+            f6.get(bestD); f6.load8u(DIST_TO_SYM_PTR); f6.i32(2); f6.op(OP.i32_shl); f6.load32(DIST_COST_PTR);
+            f6.get(bestD); f6.load8u(DIST_TO_EBITS_PTR); f6.i32(8); f6.op(OP.i32_shl);
+            f6.op(OP.i32_add); f6.op(OP.i32_add); f6.set(mCost);
+            f6.i32(0); f6.set(litSum);
+            f6.i32(0); f6.set(k);
+            f6.block(() => {
+              f6.loop(() => {
+                f6.get(k); f6.get(bestL); f6.op(OP.i32_ge_s); f6.brIf(1);
+                bufAt(() => { f6.get(p); f6.get(k); f6.op(OP.i32_add); });
+                f6.i32(2); f6.op(OP.i32_shl); f6.load32(LIT_COST_PTR);
+                f6.get(litSum); f6.op(OP.i32_add); f6.set(litSum);
+                f6.get(k); f6.i32(1); f6.op(OP.i32_add); f6.set(k);
+                f6.br(0);
+              });
+            });
+            f6.get(mCost); f6.get(litSum); f6.op(OP.i32_ge_u);
+            f6.if_(() => { f6.i32(0); f6.set(bestL); f6.i32(0); f6.set(bestD); });
+          });
+
+          // Insert p into LH3
+          insLocalAt(() => f6.get(p));
+        });
+
+        // Greedy emit + insert skipped positions into LH3
+        f6.get(bestL); f6.i32(3); f6.op(OP.i32_ge_s);
+        f6.if_(
+          () => {
+            emitMatchFreq(bestL, bestD);
+            f6.get(p); f6.get(bestL); f6.op(OP.i32_add); f6.set(qEnd);
+            f6.get(bestL); f6.i32(128); f6.op(OP.i32_lt_s);
+            f6.if_(() => {
+              f6.get(p); f6.i32(1); f6.op(OP.i32_add); f6.set(k);
+              f6.block(() => {
+                f6.loop(() => {
+                  f6.get(k); f6.get(qEnd); f6.op(OP.i32_ge_s); f6.brIf(1);
+                  insLocalAt(() => f6.get(k));
+                  f6.get(k); f6.i32(1); f6.op(OP.i32_add); f6.set(k);
+                  f6.br(0);
+                });
+              });
+            });
+            f6.get(qEnd); f6.set(p);
+          },
+          () => {
+            emitLiteral(() => bufAt(() => f6.get(p)));
+            f6.get(p); f6.i32(1); f6.op(OP.i32_add); f6.set(p);
+          },
+        );
+        f6.br(0);
+      });
+    });
+  }
+
   const encodeBody = (emit: CodeEmit, locals: Array<[number, number]>): number[] => {
     const b: number[] = [];
     pushUleb(b, locals.length);
@@ -1647,6 +2078,9 @@ function buildWasmModule(): WebAssembly.Module {
     encodeBody(f1, [[31, VAL_I32]]),
     encodeBody(f2, [[4, VAL_I32]]),
     encodeBody(f3, [[37, VAL_I32], [2, VAL_I64]]),
+    encodeBody(f4, [[1, VAL_I32]]),
+    encodeBody(f5, [[7, VAL_I32]]),
+    encodeBody(f6, [[19, VAL_I32]]),
   ];
   const codePayload: number[] = [];
   pushUleb(codePayload, bodies.length);
@@ -1692,6 +2126,18 @@ export class WasmDeflateEngine {
     useRmq: number,
     numBuckets: number,
   ) => void;
+  private readonly fnLzRowReset: () => void;
+  private readonly fnLzRowCommit: (bufPtr: number, fromPos: number, toPos: number) => void;
+  private readonly fnLzRowScore: (
+    bufPtr: number,
+    basePos: number,
+    scoreStart: number,
+    scoreEnd: number,
+    bpp: number,
+    numProbes: number,
+    chainDepth: number,
+    useCosts: number,
+  ) => void;
 
   private rawPtr = RAW_BASE_PTR;
   private rle1Ptr = RAW_BASE_PTR;
@@ -1713,11 +2159,17 @@ export class WasmDeflateEngine {
       findMatches: WasmDeflateEngine['fnFindMatches'];
       prepareRun258: WasmDeflateEngine['fnPrepareRun258'];
       optimizeDP: WasmDeflateEngine['fnOptimizeDP'];
+      lzRowReset: () => void;
+      lzRowCommit: WasmDeflateEngine['fnLzRowCommit'];
+      lzRowScore: WasmDeflateEngine['fnLzRowScore'];
     };
     this.fnResetHead = exp.resetHead;
     this.fnFindMatches = exp.findMatches;
     this.fnPrepareRun258 = exp.prepareRun258;
     this.fnOptimizeDP = exp.optimizeDP;
+    this.fnLzRowReset = exp.lzRowReset;
+    this.fnLzRowCommit = exp.lzRowCommit;
+    this.fnLzRowScore = exp.lzRowScore;
 
     this.u8 = new Uint8Array(this.mem.buffer);
     this.u16 = new Uint16Array(this.mem.buffer);
@@ -1828,6 +2280,50 @@ export class WasmDeflateEngine {
       backLen: this.u16.subarray(BACK_LEN_PTR >>> 1, (BACK_LEN_PTR >>> 1) + B + 1),
       backDist: this.u16.subarray(BACK_DIST_PTR >>> 1, (BACK_DIST_PTR >>> 1) + B + 1),
       backJump: this.i32.subarray(BACK_JUMP_PTR >>> 2, (BACK_JUMP_PTR >>> 2) + B + 1),
+    };
+  }
+
+  lzRowInit(maxBufBytes: number, probeDists: number[]): void {
+    this.rawPtr = RAW_BASE_PTR;
+    this.ensureBytes(RAW_BASE_PTR + maxBufBytes);
+    const pIdx = PROBE_PTR >>> 2;
+    for (let i = 0; i < probeDists.length; i++) {
+      this.i32[pIdx + i] = probeDists[i];
+    }
+    this.fnLzRowReset();
+  }
+
+  lzRowSetCosts(litCostU32: Uint32Array, distCostU32: Uint32Array, lenCostU32: Uint32Array): void {
+    this.u32.set(litCostU32, LIT_COST_PTR >>> 2);
+    this.u32.set(distCostU32, DIST_COST_PTR >>> 2);
+    this.u32.set(lenCostU32, LEN_COST_PTR >>> 2);
+  }
+
+  lzRowWrite(offset: number, data: Uint8Array): void {
+    this.u8.set(data, this.rawPtr + offset);
+  }
+
+  lzRowReadBuf(len: number): Uint8Array {
+    return this.u8.slice(this.rawPtr, this.rawPtr + len);
+  }
+
+  lzRowCommit(fromPos: number, toPos: number): void {
+    this.fnLzRowCommit(this.rawPtr, fromPos, toPos);
+  }
+
+  lzRowScore(
+    basePos: number,
+    scoreStart: number,
+    scoreEnd: number,
+    bpp: number,
+    numProbes: number,
+    chainDepth: number,
+    useCosts: boolean,
+  ): { litFreqs: Int32Array; distFreqs: Int32Array } {
+    this.fnLzRowScore(this.rawPtr, basePos, scoreStart, scoreEnd, bpp, numProbes, chainDepth, useCosts ? 1 : 0);
+    return {
+      litFreqs: this.i32.subarray(LZ_LIT_FREQ_PTR >>> 2, (LZ_LIT_FREQ_PTR >>> 2) + 286),
+      distFreqs: this.i32.subarray(LZ_DIST_FREQ_PTR >>> 2, (LZ_DIST_FREQ_PTR >>> 2) + 30),
     };
   }
 }

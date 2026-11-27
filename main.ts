@@ -52,15 +52,15 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     if (rawLen <= 1000000) {
       const denseSmall = !isCt3 && cand.bestTotalBytes > 60000;
       const isS36 = cand.filterName === 'vs36p72' || cand.filterName === 'vs8p12bi';
-      iterations = isCt3 ? 12 : (denseSmall ? 8 : (isS36 ? 11 : 10));
-      btDepth = isCt3 ? 384 : (denseSmall ? 80 : (isS36 ? 384 : 128));
-      maxBlocks = isCt3 ? 12 : (denseSmall ? 16 : 16);
+      iterations = isCt3 ? (cand.bestTotalBytes > 15000 ? 13 : 14) : (denseSmall ? 10 : (isS36 ? 11 : 10));
+      btDepth = isCt3 ? 384 : (denseSmall ? 192 : (isS36 ? 384 : 128));
+      maxBlocks = isCt3 ? 12 : 16;
       fullSublenLimit = 258;
-      dualSeed = false;
-      basins = 1;
-      reDpIters = isCt3 ? 4 : (isS36 ? 2 : 0);
+      dualSeed = denseSmall;
+      basins = denseSmall ? 2 : 1;
+      reDpIters = isCt3 ? 4 : (denseSmall ? 3 : (isS36 ? 1 : 0));
       bottomUpSplit = isCt3 || isS36 || denseSmall;
-      rmqLastIters = denseSmall ? 2 : 999;
+      rmqLastIters = 999;
     } else if (rawLen <= 2000000) {
       iterations = 14;
       btDepth = 128;
@@ -79,8 +79,8 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
       rmqLastIters = 2;
     } else if (cand.form.bpp <= 3) {
       const semiDense = cand.bestTotalBytes > 120000;
-      iterations = semiDense ? 13 : 8;
-      btDepth = semiDense ? 144 : 256;
+      iterations = semiDense ? 13 : 7;
+      btDepth = semiDense ? 128 : 256;
       maxBlocks = semiDense ? 14 : 16;
       fullSublenLimit = 258;
       basins = 1;
@@ -89,12 +89,12 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
       rmqLastIters = semiDense ? 3 : 4;
     } else {
       const midAlpha = cand.bestTotalBytes > 80000;
-      iterations = midAlpha ? 6 : 7;
+      iterations = midAlpha ? 5 : 7;
       btDepth = midAlpha ? 256 : 112;
       maxBlocks = midAlpha ? 20 : 16;
       fullSublenLimit = 258;
       basins = midAlpha ? 3 : 1;
-      reDpIters = midAlpha ? 0 : 1;
+      reDpIters = 1;
       bottomUpSplit = true;
       rmqLastIters = midAlpha ? 3 : 999;
     }

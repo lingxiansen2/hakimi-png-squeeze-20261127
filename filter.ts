@@ -1,4 +1,5 @@
 import { constants, deflateSync } from 'node:zlib';
+import { fastDynamicBlockBits, wasmEngine } from './deflate.ts';
 import { filterRowFast } from './png.ts';
 
 export interface PaletteColour {
@@ -502,8 +503,10 @@ function viterbiStrip(
 ): Uint8Array {
   const numS = Math.ceil(height / stripRows);
   const zOpts = { level, memLevel, strategy };
-  let states: Array<{ f: number; cost: number; filters: Uint8Array; raw: Uint8Array }> = [
-    { f: -1, cost: 0, filters: new Uint8Array(numS), raw: new Uint8Array(height * rowLen) },
+  const dictScratch = new Uint8Array(32768);
+  const zOptsDict = { level, memLevel, strategy, dictionary: dictScratch };
+  let states: Array<{ f: number; cost: number; filters: Uint8Array }> = [
+    { f: -1, cost: 0, filters: new Uint8Array(numS) },
   ];
 
   // For 1-row strips, test all 5 filters cleanly
@@ -514,10 +517,21 @@ function viterbiStrip(
     const y1 = Math.min(height, y0 + stripRows);
     const off0 = y0 * rowLen;
     const off1 = y1 * rowLen;
+    const dictStartOff = Math.max(0, off0 - 32768);
+    const dictLen = off0 - dictStartOff;
+    const psStart = dictLen > 0 ? Math.floor(Math.floor(dictStartOff / rowLen) / stripRows) : s;
     const cands: Array<{ st: (typeof states)[number]; f: number; cost: number }> = [];
     for (let si = 0; si < states.length; si++) {
       const st = states[si];
-      const before = st.raw.subarray(Math.max(0, off0 - 32768), off0);
+      if (dictLen > 0) {
+        for (let ps = psStart; ps < s; ps++) {
+          const p0 = Math.max(dictStartOff, ps * stripRows * rowLen);
+          const p1 = Math.min(off0, (ps + 1) * stripRows * rowLen);
+          dictScratch.set(mats[st.filters[ps]].subarray(p0, p1), p0 - dictStartOff);
+        }
+      }
+      const before = dictScratch.subarray(0, dictLen);
+      if (dictLen > 0) zOptsDict.dictionary = before;
       if (topFilters !== null) {
         const f0 = topFilters[s * 3];
         const f1 = topFilters[s * 3 + 1];
@@ -531,7 +545,7 @@ function viterbiStrip(
           const len =
             deflateSync(
               mats[t].subarray(off0, off1),
-              before.length === 0 ? zOpts : { ...zOpts, dictionary: before },
+              dictLen === 0 ? zOpts : zOptsDict,
             ).length + (st.f !== -1 && t !== st.f ? switchPen : 0);
           cands.push({ st, f: t, cost: st.cost + len });
         }
@@ -541,7 +555,7 @@ function viterbiStrip(
           const len =
             deflateSync(
               mats[t].subarray(off0, off1),
-              before.length === 0 ? zOpts : { ...zOpts, dictionary: before },
+              dictLen === 0 ? zOpts : zOptsDict,
             ).length + (st.f !== -1 && t !== st.f ? switchPen : 0);
           cands.push({ st, f: t, cost: st.cost + len });
         }
@@ -554,11 +568,9 @@ function viterbiStrip(
       const c = cands[ci];
       if (seenF.has(c.f)) continue;
       seenF.add(c.f);
-      const nr = s === 0 ? new Uint8Array(height * rowLen) : c.st.raw.slice();
-      nr.set(mats[c.f].subarray(off0, off1), off0);
       const nf = c.st.filters.slice();
       nf[s] = c.f;
-      next.push({ f: c.f, cost: c.cost, filters: nf, raw: nr });
+      next.push({ f: c.f, cost: c.cost, filters: nf });
       if (next.length >= beam) break;
     }
     states = next;
@@ -566,7 +578,12 @@ function viterbiStrip(
 
   const best = states[0];
   const filters = best.filters.slice();
-  const raw = best.raw;
+  const raw = new Uint8Array(height * rowLen);
+  for (let s = 0; s < numS; s++) {
+    const y0 = s * stripRows;
+    const y1 = Math.min(height, y0 + stripRows);
+    raw.set(mats[filters[s]].subarray(y0 * rowLen, y1 * rowLen), y0 * rowLen);
+  }
 
   if (bidirRefine && stripRows >= 2) {
     const padRows = Math.min(stripRows, 12);
@@ -774,58 +791,93 @@ function refine4RowContext(
 }
 
 /**
- * Refine local row bands of height `bandSizes` against a >=36KB context window
- * before and after the band using level-5 zlib.
+ * Refine local row bands [step, ctxBefore, ctxAfter, marginBits] using WASM
+ * incremental 32KB-window Row-LZ77 + fast Huffman block bit scoring.
  */
-function refineBandContext(
+function lzRowRefine(
   mats: Uint8Array[],
   baseRaw: Uint8Array,
   height: number,
   rowLen: number,
-  bandSizes: number[],
-  level = 5,
+  bpp: number,
+  passes: Array<[number, number, number, number]>,
 ): Uint8Array {
-  const raw = baseRaw.slice();
-  const ctxRows = Math.ceil(36864 / rowLen);
-  const zOpts = { level, memLevel: 8 };
-  for (let bi = 0; bi < bandSizes.length; bi++) {
-    const bandH = bandSizes[bi];
-    for (let y0 = 0; y0 < height; y0 += bandH) {
-      const y1 = Math.min(height, y0 + bandH);
+  const fChoice = new Uint8Array(height);
+  for (let y = 0; y < height; y++) fChoice[y] = baseRaw[y * rowLen];
+  const probes = [bpp * 2, rowLen - bpp, rowLen, rowLen + bpp, rowLen * 2].filter(
+    (d) => d > 4 && d <= 32767,
+  );
+  const totalBytes = height * rowLen;
+
+  for (let pi = 0; pi < passes.length; pi++) {
+    const [step, ctxBefore, ctxAfter, marginBits] = passes[pi];
+    wasmEngine.lzRowInit(totalBytes, probes);
+    for (let y = 0; y < height; y++) {
+      wasmEngine.lzRowWrite(y * rowLen, mats[fChoice[y]].subarray(y * rowLen, (y + 1) * rowLen));
+    }
+    for (let y0 = 0; y0 < height; y0 += step) {
+      const y1 = Math.min(height, y0 + step);
       let hasNz = false;
       for (let y = y0; y < y1 && !hasNz; y++) {
+        const m = mats[fChoice[y]];
         const ro = y * rowLen;
         for (let i = 1; i < rowLen; i++) {
-          if (raw[ro + i] !== 0) {
+          if (m[ro + i] !== 0) {
             hasNz = true;
             break;
           }
         }
       }
-      if (!hasNz) continue;
-      const wStart = Math.max(0, y0 - ctxRows);
-      const wEnd = Math.min(height, y1 + ctxRows);
-      const win = raw.subarray(wStart * rowLen, wEnd * rowLen).slice();
+      if (!hasNz) {
+        wasmEngine.lzRowCommit(y0 * rowLen, y1 * rowLen);
+        continue;
+      }
+      const w0 = Math.max(0, y0 - ctxBefore);
+      const w1 = Math.min(height, y1 + ctxAfter);
+      const basePos = y0 * rowLen;
+      const res0 = wasmEngine.lzRowScore(basePos, w0 * rowLen, w1 * rowLen, bpp, probes.length, 24, false);
+      const origBits = fastDynamicBlockBits(res0.litFreqs, res0.distFreqs);
+      let bestBits = origBits;
       let bestF = -1;
-      let bestLen = deflateSync(win, zOpts).length;
-      for (const f of [0, 1, 2, 4]) {
-        for (let y = y0; y < y1; y++) {
-          win.set(mats[f].subarray(y * rowLen, (y + 1) * rowLen), (y - wStart) * rowLen);
+      let uniform = true;
+      const f0 = fChoice[y0];
+      for (let y = y0 + 1; y < y1; y++) {
+        if (fChoice[y] !== f0) {
+          uniform = false;
+          break;
         }
-        const len = deflateSync(win, zOpts).length;
-        if (len < bestLen) {
-          bestLen = len;
+      }
+      for (const f of [0, 1, 2, 4]) {
+        if (uniform && f === f0) continue;
+        for (let y = y0; y < y1; y++) {
+          wasmEngine.lzRowWrite(y * rowLen, mats[f].subarray(y * rowLen, (y + 1) * rowLen));
+        }
+        const res = wasmEngine.lzRowScore(basePos, w0 * rowLen, w1 * rowLen, bpp, probes.length, 24, false);
+        const bits = fastDynamicBlockBits(res.litFreqs, res.distFreqs);
+        if (bits < bestBits) {
+          bestBits = bits;
           bestF = f;
         }
       }
-      if (bestF !== -1) {
+      if (bestF !== -1 && bestBits + marginBits < origBits) {
         for (let y = y0; y < y1; y++) {
-          raw.set(mats[bestF].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+          fChoice[y] = bestF;
+          wasmEngine.lzRowWrite(y * rowLen, mats[bestF].subarray(y * rowLen, (y + 1) * rowLen));
+        }
+      } else {
+        for (let y = y0; y < y1; y++) {
+          wasmEngine.lzRowWrite(y * rowLen, mats[fChoice[y]].subarray(y * rowLen, (y + 1) * rowLen));
         }
       }
+      wasmEngine.lzRowCommit(y0 * rowLen, y1 * rowLen);
     }
   }
-  return raw;
+
+  const out = new Uint8Array(totalBytes);
+  for (let y = 0; y < height; y++) {
+    out.set(mats[fChoice[y]].subarray(y * rowLen, (y + 1) * rowLen), y * rowLen);
+  }
+  return out;
 }
 
 function generateVariants(
@@ -921,7 +973,7 @@ function generateVariants(
       out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 4, 1, 4, false), isStrip: true });
     } else if (baseEstBytes > 130000) {
       const vs28 = viterbiStrip(mats, height, rowLen, 28, 36, true, 6, 3, 4, false, constants.Z_FILTERED);
-      out.push({ name: 'vs28p36b', raw: refineBandContext(mats, vs28, height, rowLen, [16, 8], 5), isStrip: true });
+      out.push({ name: 'vs28p36b', raw: lzRowRefine(mats, vs28, height, rowLen, bpp, [[16, 3, 4, 24], [8, 3, 4, 24], [4, 3, 4, 24]]), isStrip: true });
     } else {
       out.push({ name: 'vs8p12', raw: viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false), isStrip: true });
     }
@@ -1072,8 +1124,8 @@ export function screenCandidates(
   const topFast = prePool[0]?.fastTotal ?? 0;
   for (let i = 0; i < prePool.length; i++) {
     const e = prePool[i];
-    const closeRunner = i === 1 && e.fastTotal <= Math.floor(topFast * 1.006);
-    if (i === 0 || closeRunner || (e.form.colourType === 0 && e.filterName === '0' && !hasCt0F0) || (e.isStrip && !hasStrip && e.fastTotal <= Math.floor(topFast * 1.015))) {
+    const closeRunner = i === 1 && e.fastTotal <= topFast + 4;
+    if (i === 0 || closeRunner || (e.form.colourType === 0 && e.filterName === '0' && !hasCt0F0 && e.fastTotal <= Math.floor(topFast * 1.004)) || (e.isStrip && !hasStrip && e.fastTotal <= Math.floor(topFast * 1.015))) {
       promoted.push(e);
       if (e.isStrip) hasStrip = true;
       if (e.form.colourType === 0 && e.filterName === '0') hasCt0F0 = true;
