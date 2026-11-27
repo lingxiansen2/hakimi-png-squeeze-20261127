@@ -104,6 +104,7 @@ const huffPkgR = new Int32Array(8192);
 let huffCurA = new Int32Array(600);
 let huffNextA = new Int32Array(600);
 const huffStack = new Int32Array(1024);
+const huffDepth = new Uint8Array(600);
 
 export function huffmanLengths(freqs: Int32Array | Float64Array, n: number, maxBits: number): Uint8Array {
   const lens = new Uint8Array(n);
@@ -151,7 +152,41 @@ function huffmanLengthsInto(
   for (let i = 0; i < m; i++) {
     const s = huffActive[i];
     huffPkgW[i] = freqs[s];
-    huffPkgSym[i] = s;
+  }
+
+  // O(m) two-queue optimal Huffman fast path; falls back to Package-Merge only if depth > maxBits
+  let lp = 0;
+  let qp = m;
+  const root = 2 * m - 2;
+  for (let nid = m; nid <= root; nid++) {
+    let a: number;
+    if (lp < m && (qp >= nid || huffPkgW[lp] <= huffPkgW[qp])) a = lp++;
+    else a = qp++;
+    let b: number;
+    if (lp < m && (qp >= nid || huffPkgW[lp] <= huffPkgW[qp])) b = lp++;
+    else b = qp++;
+    huffPkgW[nid] = huffPkgW[a] + huffPkgW[b];
+    huffPkgL[nid] = a;
+    huffPkgR[nid] = b;
+  }
+  huffDepth[root] = 0;
+  let overLimit = false;
+  for (let nid = root; nid >= m; nid--) {
+    const d = huffDepth[nid] + 1;
+    if (d > maxBits) {
+      overLimit = true;
+      break;
+    }
+    huffDepth[huffPkgL[nid]] = d;
+    huffDepth[huffPkgR[nid]] = d;
+  }
+  if (!overLimit) {
+    for (let i = 0; i < m; i++) lens[huffActive[i]] = huffDepth[i];
+    return;
+  }
+
+  for (let i = 0; i < m; i++) {
+    huffPkgSym[i] = huffActive[i];
     huffPkgL[i] = -1;
     huffPkgR[i] = -1;
     huffCurA[i] = i;
@@ -1083,7 +1118,7 @@ function findBlockSplitsUnionDP(
       if (p >= minGap && count - p >= minGap) rawPts.push(p);
     }
   }
-  const uStep = Math.max(minGap, Math.floor(count / 28));
+  const uStep = Math.max(minGap, Math.floor(count / Math.max(28, maxCandidates)));
   for (let p = uStep; p < count - minGap; p += uStep) rawPts.push(p);
 
   rawPts.sort((a, b) => a - b);
@@ -1718,7 +1753,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
   const useFine = isSmall || opts.fineSplit === true;
   const rleModel = opts.rleModel === true;
   const initProbes = useFine ? collectSplitProbes(raw, opts.rowLen, lazy.syms, lazy.dists, lazy.bytePos, lazy.count) : null;
-  const rawSplits = findBlockSplits(lazy.syms, lazy.dists, lazy.count, opts.maxBlocks, false, initProbes);
+  const rawSplits = findBlockSplits(lazy.syms, lazy.dists, lazy.count, opts.maxBlocks, opts.fineSplit === true, initProbes);
 
   const blockRanges: Array<[number, number, number, number]> = [];
   for (let bi = 0; bi < rawSplits.length - 1; bi++) {
@@ -1747,7 +1782,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
 
   const probeDists: number[] = [];
   if (opts.rowLen > 0 && opts.bpp > 0) {
-    const rawProbes = [opts.bpp, opts.bpp * 2, opts.rowLen - opts.bpp, opts.rowLen, opts.rowLen + opts.bpp, opts.rowLen * 2];
+    const rawProbes = [opts.bpp, opts.bpp * 2, opts.rowLen - opts.bpp, opts.rowLen, opts.rowLen + opts.bpp, opts.rowLen * 2, opts.rowLen * 3];
     for (let i = 0; i < rawProbes.length; i++) {
       const d = rawProbes[i];
       if (d > 4 && d <= 32767 && !probeDists.includes(d)) probeDists.push(d);
@@ -1792,7 +1827,8 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     }
 
     const numBasinsRaw = opts.basins ?? (opts.dualSeed ? 2 : 1);
-    const numBasins = numBasinsRaw >= 3 && chunkLits * 12 < (sEnd - sStart) ? 1 : numBasinsRaw;
+    const isMatchHeavy = chunkLits * 12 < (sEnd - sStart);
+    const numBasins = numBasinsRaw >= 3 && isMatchHeavy && bEnd - bStart < 250000 ? 1 : numBasinsRaw;
     const rmqLast = opts.rmqLastIters ?? 999;
     const useMultiScout = numBasins >= 3 && opts.iterations >= 4;
     let opt = optimizeChunkWithSeed(
@@ -1815,14 +1851,18 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       const candSeeds: Array<[Int32Array | null, Int32Array | null, number]> =
         numBasins === 3 ? [] : [[null, null, 0x9e3779b9]];
       if (numBasins >= 3 && opts.iterations >= 4) {
-        const litHeavyF = new Int32Array(286);
-        const distHeavyF = new Int32Array(30);
-        litHeavyF[256] = 1;
-        for (let p = bStart; p < bEnd; p++) litHeavyF[raw[p]]++;
-        for (let s = 257; s < 286; s++) litHeavyF[s] = 1;
-        distHeavyF.fill(1);
-
-        candSeeds.push([litHeavyF, distHeavyF, 0x85ebca6b]);
+        if (isMatchHeavy) {
+          // Match-heavy blocks (e.g. len3=0 from fastLazyParse): scout Fixed-Huffman basin so dead short symbols unlock
+          candSeeds.push([null, null, 0]);
+        } else {
+          const litHeavyF = new Int32Array(286);
+          const distHeavyF = new Int32Array(30);
+          litHeavyF[256] = 1;
+          for (let p = bStart; p < bEnd; p++) litHeavyF[raw[p]]++;
+          for (let s = 257; s < 286; s++) litHeavyF[s] = 1;
+          distHeavyF.fill(1);
+          candSeeds.push([litHeavyF, distHeavyF, 0x85ebca6b]);
+        }
       }
 
       let bestAlt: ReturnType<typeof optimizeChunkWithSeed> | null = null;
@@ -1832,6 +1872,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
         if (bestAlt === null || sc.bits < bestAlt.bits) bestAlt = sc;
       }
       if (bestAlt !== null) {
+        const origOpt = opt;
         const scoutWon = bestAlt.bits < opt.bits;
         if (scoutWon) opt = bestAlt;
         if (numBasins >= 3) {
@@ -1850,13 +1891,14 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
             rleModel,
           );
           if (ref.bits < opt.bits) opt = ref;
-          if (!scoutWon && bestAlt.bits <= Math.floor(opt.bits * 1.0005)) {
+          const runnerUp = scoutWon ? origOpt : bestAlt;
+          if (runnerUp.bits <= Math.floor(opt.bits * 1.0005)) {
             const ref2 = optimizeChunkWithSeed(
               raw,
               bStart,
               bEnd,
-              bestAlt.litFreqs,
-              bestAlt.distFreqs,
+              runnerUp.litFreqs,
+              runnerUp.distFreqs,
               Math.min(3, refIters),
               0,
               opts.fullSublenLimit,
@@ -1956,13 +1998,13 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       const reOptBlocks: typeof optBlocks = [];
       let reOptBits = 0;
       let prevEnd = -1;
-      const reBt = Math.min(opts.btDepth, isSmall ? 256 : (useFine ? 192 : 160));
+      const reBt = Math.min(opts.btDepth, isSmall ? 256 : 128);
       for (let bi = 0; bi < finalBlocks.length; bi++) {
         const fb = finalBlocks[bi];
         const bLen = fb.bEnd - fb.bStart;
         const matchOrig = optBlocks.some((ob) => {
           if (ob.bStart === fb.bStart && ob.bEnd === fb.bEnd) return true;
-          if (useFine || bLen > effChunkCap) return false;
+          if ((useFine && opts.dualSeed) || bLen > effChunkCap) return false;
           const ov = Math.min(fb.bEnd, ob.bEnd) - Math.max(fb.bStart, ob.bStart);
           return ov > 0 && ov * 100 >= Math.max(bLen, ob.bEnd - ob.bStart) * 99;
         });
@@ -2094,7 +2136,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       }
       reBytePos[reSymCount] = n;
       const reProbes2 = collectSplitProbes(raw, opts.rowLen, reSyms, reDists, reBytePos, reSymCount);
-      const pass2Splits = findBlockSplitsUnionDP(reSyms, reDists, reSymCount, [curSymSplits, reProbes2], 28);
+      const pass2Splits = findBlockSplitsUnionDP(reSyms, reDists, reSymCount, [curSymSplits, reProbes2], opts.fineSplit ? 40 : 28);
       let pass2Tot = 0;
       const pass2Blks: typeof optBlocks = [];
       for (let bi = 0; bi < pass2Splits.length - 1; bi++) {

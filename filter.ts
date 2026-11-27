@@ -1,5 +1,5 @@
 import { constants, deflateSync } from 'node:zlib';
-import { fastDynamicBlockBits, wasmEngine } from './deflate.ts';
+import { fastDynamicBlockBits, huffmanLengths, wasmEngine } from './deflate.ts';
 import { filterRowFast } from './png.ts';
 
 export interface PaletteColour {
@@ -822,6 +822,87 @@ function refine4RowContext(
   return raw;
 }
 
+function applyExactDupUpNz(
+  baseRaw: Uint8Array,
+  samples: Uint8Array,
+  height: number,
+  stride: number,
+): Uint8Array | null {
+  const rowLen = stride + 1;
+  let out: Uint8Array | null = null;
+  for (let y = 1; y < height; y++) {
+    const a = y * stride;
+    const b = a - stride;
+    let eq = true;
+    for (let x = 0; x < stride; x++) {
+      if (samples[a + x] !== samples[b + x]) {
+        eq = false;
+        break;
+      }
+    }
+    if (!eq) continue;
+    const off = y * rowLen;
+    let hasNz = false;
+    for (let x = 1; x < rowLen; x++) {
+      if (baseRaw[off + x] !== 0) {
+        hasNz = true;
+        break;
+      }
+    }
+    if (!hasNz) continue;
+    if (out === null) out = baseRaw.slice();
+    out[off] = 2;
+    out.fill(0, off + 1, off + rowLen);
+  }
+  return out;
+}
+
+const LZ_LEN_EXTRA = Uint8Array.of(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0);
+const LZ_DIST_EXTRA = Uint8Array.of(0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13);
+const LZ_LEN_BASE = Int32Array.of(3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258);
+
+function computeGlobalLzCosts(raw: Uint8Array, bpp: number, rowLen: number) {
+  const probes = [rowLen, rowLen * 2, rowLen * 4];
+  const n = Math.min(raw.length, 1500000);
+  wasmEngine.lzRowInit(n, probes);
+  wasmEngine.lzRowWrite(0, raw.subarray(0, n));
+  const res = wasmEngine.lzRowScore(0, 0, n, bpp, probes.length, 16, false);
+  const lf = res.litFreqs.slice();
+  const df = res.distFreqs.slice();
+  for (let i = 0; i < 256; i++) if (lf[i] === 0) lf[i] = 1;
+  for (let i = 257; i < 286; i++) if (lf[i] === 0) lf[i] = 1;
+  for (let i = 0; i < 30; i++) if (df[i] === 0) df[i] = 1;
+  const litLens = huffmanLengths(lf, 286, 15);
+  const distLens = huffmanLengths(df, 30, 15);
+  const litCostU32 = new Uint32Array(286);
+  const distCostU32 = new Uint32Array(30);
+  const lenCostU32 = new Uint32Array(259);
+  for (let i = 0; i < 286; i++) {
+    let b = litLens[i] || 15;
+    if (i >= 257) b += LZ_LEN_EXTRA[i - 257];
+    litCostU32[i] = b * 256;
+  }
+  for (let i = 0; i < 30; i++) distCostU32[i] = ((distLens[i] || 15) + LZ_DIST_EXTRA[i]) * 256;
+  for (let i = 0; i < 29; i++) {
+    const nxt = i === 28 ? 259 : LZ_LEN_BASE[i + 1];
+    for (let l = LZ_LEN_BASE[i]; l < nxt; l++) lenCostU32[l] = litCostU32[257 + i];
+  }
+  return { litCostU32, distCostU32, lenCostU32 };
+}
+
+function scoreGlobalLzBits(litF: Int32Array, distF: Int32Array, litC: Uint32Array, distC: Uint32Array): number {
+  let s = 0;
+  for (let i = 0; i < 286; i++) {
+    const f = litF[i];
+    if (f > 0) s += f * litC[i];
+  }
+  for (let i = 0; i < 30; i++) {
+    const f = distF[i];
+    if (f > 0) s += f * distC[i];
+  }
+  return s;
+}
+
 /**
  * Refine local row bands [step, ctxBefore, ctxAfter, marginBits] using WASM
  * incremental 32KB-window Row-LZ77 + fast Huffman block bit scoring.
@@ -834,20 +915,28 @@ function lzRowRefine(
   bpp: number,
   passes: Array<[number, number, number, number]>,
   filterList = [0, 1, 2, 4],
+  useGlobalCosts = false,
 ): Uint8Array {
   const fChoice = new Uint8Array(height);
   for (let y = 0; y < height; y++) fChoice[y] = baseRaw[y * rowLen];
-  const probes = [bpp * 2, rowLen - bpp, rowLen, rowLen + bpp, rowLen * 2].filter(
-    (d) => d > 4 && d <= 32767,
-  );
+  const probes = useGlobalCosts
+    ? [rowLen, rowLen * 2, rowLen * 3, rowLen * 4, rowLen * 6, rowLen * 8]
+    : [bpp * 2, rowLen - bpp, rowLen, rowLen + bpp, rowLen * 2].filter((d) => d > 4 && d <= 32767);
   const totalBytes = height * rowLen;
+  const maxCtxRows = Math.floor(28672 / rowLen);
+  const gCosts = useGlobalCosts ? computeGlobalLzCosts(baseRaw, bpp, rowLen) : null;
 
   for (let pi = 0; pi < passes.length; pi++) {
     const [step, ctxBefore, ctxAfter, marginBits] = passes[pi];
     wasmEngine.lzRowInit(totalBytes, probes);
+    if (gCosts !== null) {
+      wasmEngine.lzRowSetCosts(gCosts.litCostU32, gCosts.distCostU32, gCosts.lenCostU32);
+    }
     for (let y = 0; y < height; y++) {
       wasmEngine.lzRowWrite(y * rowLen, mats[fChoice[y]].subarray(y * rowLen, (y + 1) * rowLen));
     }
+    let committedRow = 0;
+    const effMargin = gCosts !== null ? marginBits * 256 : marginBits;
     for (let y0 = 0; y0 < height; y0 += step) {
       const y1 = Math.min(height, y0 + step);
       let hasNz = false;
@@ -862,14 +951,24 @@ function lzRowRefine(
         }
       }
       if (!hasNz) {
-        wasmEngine.lzRowCommit(y0 * rowLen, y1 * rowLen);
+        if (!useGlobalCosts) wasmEngine.lzRowCommit(y0 * rowLen, y1 * rowLen);
         continue;
       }
       const w0 = Math.max(0, y0 - ctxBefore);
       const w1 = Math.min(height, y1 + ctxAfter);
-      const basePos = y0 * rowLen;
-      const res0 = wasmEngine.lzRowScore(basePos, w0 * rowLen, w1 * rowLen, bpp, probes.length, 24, false);
-      const origBits = fastDynamicBlockBits(res0.litFreqs, res0.distFreqs);
+      let basePos = y0 * rowLen;
+      if (useGlobalCosts) {
+        const baseRow = Math.max(0, w0 - maxCtxRows);
+        basePos = baseRow * rowLen;
+        if (baseRow > committedRow) {
+          wasmEngine.lzRowCommit(committedRow * rowLen, basePos);
+          committedRow = baseRow;
+        }
+      }
+      const res0 = wasmEngine.lzRowScore(basePos, w0 * rowLen, w1 * rowLen, bpp, probes.length, 24, useGlobalCosts);
+      const origBits = gCosts !== null
+        ? scoreGlobalLzBits(res0.litFreqs, res0.distFreqs, gCosts.litCostU32, gCosts.distCostU32)
+        : fastDynamicBlockBits(res0.litFreqs, res0.distFreqs);
       let bestBits = origBits;
       let bestF = -1;
       let uniform = true;
@@ -883,27 +982,27 @@ function lzRowRefine(
       for (let fi2 = 0; fi2 < filterList.length; fi2++) {
         const f = filterList[fi2];
         if (uniform && f === f0) continue;
-        for (let y = y0; y < y1; y++) {
-          wasmEngine.lzRowWrite(y * rowLen, mats[f].subarray(y * rowLen, (y + 1) * rowLen));
-        }
-        const res = wasmEngine.lzRowScore(basePos, w0 * rowLen, w1 * rowLen, bpp, probes.length, 24, false);
-        const bits = fastDynamicBlockBits(res.litFreqs, res.distFreqs);
+        if (useGlobalCosts && y0 === 0 && f >= 2 && f !== 4) continue;
+        wasmEngine.lzRowWrite(y0 * rowLen, mats[f].subarray(y0 * rowLen, y1 * rowLen));
+        const res = wasmEngine.lzRowScore(basePos, w0 * rowLen, w1 * rowLen, bpp, probes.length, 24, useGlobalCosts);
+        const bits = gCosts !== null
+          ? scoreGlobalLzBits(res.litFreqs, res.distFreqs, gCosts.litCostU32, gCosts.distCostU32)
+          : fastDynamicBlockBits(res.litFreqs, res.distFreqs);
         if (bits < bestBits) {
           bestBits = bits;
           bestF = f;
         }
       }
-      if (bestF !== -1 && bestBits + marginBits < origBits) {
-        for (let y = y0; y < y1; y++) {
-          fChoice[y] = bestF;
-          wasmEngine.lzRowWrite(y * rowLen, mats[bestF].subarray(y * rowLen, (y + 1) * rowLen));
-        }
+      if (bestF !== -1 && bestBits + effMargin < origBits) {
+        for (let y = y0; y < y1; y++) fChoice[y] = bestF;
+        wasmEngine.lzRowWrite(y0 * rowLen, mats[bestF].subarray(y0 * rowLen, y1 * rowLen));
       } else {
         for (let y = y0; y < y1; y++) {
           wasmEngine.lzRowWrite(y * rowLen, mats[fChoice[y]].subarray(y * rowLen, (y + 1) * rowLen));
         }
       }
       wasmEngine.lzRowCommit(y0 * rowLen, y1 * rowLen);
+      committedRow = y1;
     }
   }
 
@@ -966,27 +1065,19 @@ function generateVariants(
     } else {
       out.push({ name: 'r4p8', raw: viterbiStrip(mats, height, rowLen, 4, 8, true, 3, 1, 2, false), isStrip: true });
     }
-    out.push({ name: 'vs12p16', raw: viterbiStrip(mats, height, rowLen, 12, 16, true, 4, 1, 4, false), isStrip: true });
+    const vs12 = viterbiStrip(mats, height, rowLen, 12, 16, true, 4, 1, 4, false);
+    out.push({ name: 'vs12p16', raw: vs12, isStrip: true });
+    if (exUp === null) {
+      out.push({
+        name: 'vs12p16g',
+        raw: lzRowRefine(mats, vs12, height, rowLen, bpp, [[8, 3, 4, 16], [4, 3, 4, 16], [2, 3, 4, 16]], [0, 1, 2, 4], true),
+        isStrip: true,
+      });
+    }
     return out;
   }
 
   const rawPixels = height * stride;
-  if (rawPixels <= 1500000) {
-    const emitSum = new Float64Array(height * 5);
-    for (let y = 0; y < height; y++) {
-      const off = y * rowLen + 1;
-      for (let f = 0; f < 5; f++) {
-        const m = mats[f];
-        let s = 0;
-        for (let i = 0; i < stride; i++) {
-          const v = m[off + i];
-          s += v < 128 ? v : 256 - v;
-        }
-        emitSum[y * 5 + f] = s;
-      }
-    }
-    out.push({ name: 'sum0', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitSum, height, 0), height, rowLen), isStrip: false });
-  }
 
   // Multi-scale contextual filter selection tuned per image size & density
   if (rawPixels <= 1200000) {
@@ -994,9 +1085,11 @@ function generateVariants(
       out.push({ name: 'r1p2', raw: viterbiStrip(mats, height, rowLen, 1, 2, false, 4, 1, 0, false), isStrip: true });
     } else {
       const vs8 = viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false);
+      const vs8bi = lzRowRefine(mats, vs8, height, rowLen, bpp, [[8, 3, 4, 16], [4, 3, 4, 16], [2, 3, 4, 16]]);
+      out.push({ name: 'vs8p12bi', raw: vs8bi, isStrip: true });
       out.push({
-        name: 'vs8p12bi',
-        raw: lzRowRefine(mats, vs8, height, rowLen, bpp, [[8, 3, 4, 16], [4, 3, 4, 16], [2, 3, 4, 16], [8, 3, 4, 16], [4, 3, 4, 16]]),
+        name: 'vs8p12big',
+        raw: lzRowRefine(mats, vs8bi, height, rowLen, bpp, [[2, 3, 4, 8], [1, 3, 4, 8]], [0, 1, 2, 3, 4], true),
         isStrip: true,
       });
     }
@@ -1004,9 +1097,18 @@ function generateVariants(
     if (baseEstBytes > 300000) {
       out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 4, 1, 4, false), isStrip: true });
     } else if (baseEstBytes > 120000) {
-      out.push({ name: 'vs3p5F', raw: viterbiStrip(mats, height, rowLen, 3, 5, true, 5, 3, 4, false, constants.Z_FILTERED, false, 5), isStrip: true });
+      const vs3 = viterbiStrip(mats, height, rowLen, 3, 5, true, 5, 3, 4, false, constants.Z_FILTERED, false, 5);
+      out.push({ name: 'vs3p5F', raw: vs3, isStrip: true });
+      const vs3Dup = applyExactDupUpNz(vs3, samples, height, stride);
+      if (vs3Dup !== null) out.push({ name: 'vs3p5Fd', raw: vs3Dup, isStrip: true });
     } else {
-      out.push({ name: 'vs18p36', raw: viterbiStrip(mats, height, rowLen, 18, 36, true, 5, 2, 8, false, constants.Z_DEFAULT_STRATEGY, false, 4), isStrip: true });
+      const vs18 = viterbiStrip(mats, height, rowLen, 18, 36, true, 5, 2, 8, false, constants.Z_DEFAULT_STRATEGY, false, 4);
+      out.push({ name: 'vs18p36', raw: vs18, isStrip: true });
+      out.push({
+        name: 'vs18p36g',
+        raw: lzRowRefine(mats, vs18, height, rowLen, bpp, [[12, 3, 4, 32]], [0, 1, 2, 3, 4], true),
+        isStrip: true,
+      });
     }
   } else {
     if (baseEstBytes > 300000) {
@@ -1015,7 +1117,15 @@ function generateVariants(
       const vs28 = viterbiStrip(mats, height, rowLen, 28, 36, true, 6, 3, 4, false, constants.Z_FILTERED);
       out.push({ name: 'vs28p36b', raw: lzRowRefine(mats, vs28, height, rowLen, bpp, [[16, 3, 4, 24], [8, 3, 4, 24], [4, 3, 4, 24]]), isStrip: true });
     } else {
-      out.push({ name: 'vs8p12', raw: viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false), isStrip: true });
+      const vs8 = viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false);
+      out.push({ name: 'vs8p12', raw: vs8, isStrip: true });
+      if (deflateSync(vs8, FAST_OPTS).length < 95000) {
+        out.push({
+          name: 'vs8p12g',
+          raw: lzRowRefine(mats, vs8, height, rowLen, bpp, [[16, 3, 4, 32], [8, 3, 4, 32]], [0, 1, 2, 3, 4], false),
+          isStrip: true,
+        });
+      }
     }
   }
 
@@ -1124,7 +1234,7 @@ export function screenCandidates(
 
     formEntries.sort((a, b) => a.fastTotal - b.fastTotal);
 
-    // Enable ct3-tsp on denser 16..24 colour palettes (e.g. i005)
+    // Enable ct3-tsp and ct3-resV on denser 16..24 colour palettes (e.g. i005, U:i001)
     if (
       form.colourType === 3 &&
       form.label === 'ct3-count' &&
@@ -1134,33 +1244,38 @@ export function screenCandidates(
       info.colours.length <= 24 &&
       formEntries[0].fastTotal >= 15500
     ) {
-      const tspCols = buildCooccurrenceOrder(rgba, width, height, info.colours);
-      const tspForm = makePaletteForm(rgba, tspCols, 'ct3-tsp');
-      const tspMats = precomputeRawMatrices(tspForm.samples, width, height, 1);
-      const tspEx = buildExactUp(tspMats[0], tspForm.samples, height, width, 1);
-      const tspRaw = tspEx ?? tspMats[0];
-      let tz = deflateSync(tspRaw, SCREEN_OPTS);
-      let tspName = tspEx !== null ? 'exactUp' : '0';
-      let bestTspRaw = tspRaw;
-      if (tspEx !== null) {
-        const tspEx2 = buildExactUp(tspMats[0], tspForm.samples, height, width, 2);
-        if (tspEx2 !== null && rawDigest(tspEx2) !== rawDigest(tspEx)) {
-          const tz2 = deflateSync(tspEx2, SCREEN_OPTS);
-          if (tz2.length < tz.length) {
-            tz = tz2;
-            tspName = 'exactUp2';
-            bestTspRaw = tspEx2;
+      const ordModes: Array<[string, PaletteColour[]]> = [
+        ['ct3-tsp', buildCooccurrenceOrder(rgba, width, height, info.colours)],
+        ['ct3-resV', buildResidualUpOrder(rgba, width, height, info.colours)],
+      ];
+      for (const [ordLabel, ordCols] of ordModes) {
+        const ordForm = makePaletteForm(rgba, ordCols, ordLabel);
+        const ordMats = precomputeRawMatrices(ordForm.samples, width, height, 1);
+        const ordEx = buildExactUp(ordMats[0], ordForm.samples, height, width, 1);
+        const ordRaw = ordEx ?? ordMats[0];
+        let oz = deflateSync(ordRaw, SCREEN_OPTS);
+        let ordName = ordEx !== null ? 'exactUp' : '0';
+        let bestOrdRaw = ordRaw;
+        if (ordEx !== null) {
+          const ordEx2 = buildExactUp(ordMats[0], ordForm.samples, height, width, 2);
+          if (ordEx2 !== null && rawDigest(ordEx2) !== rawDigest(ordEx)) {
+            const oz2 = deflateSync(ordEx2, SCREEN_OPTS);
+            if (oz2.length < oz.length) {
+              oz = oz2;
+              ordName = 'exactUp2';
+              bestOrdRaw = ordEx2;
+            }
           }
         }
+        prePool.push({
+          form: ordForm,
+          filterName: ordName,
+          isStrip: false,
+          raw: bestOrdRaw,
+          fastTotal: oz.length + ordForm.chunkOverhead,
+          screenZlib: new Uint8Array(oz.buffer, oz.byteOffset, oz.length),
+        });
       }
-      prePool.push({
-        form: tspForm,
-        filterName: tspName,
-        isStrip: false,
-        raw: bestTspRaw,
-        fastTotal: tz.length + tspForm.chunkOverhead,
-        screenZlib: new Uint8Array(tz.buffer, tz.byteOffset, tz.length),
-      });
     }
 
     let keptStrip = false;
@@ -1214,7 +1329,7 @@ export function screenCandidates(
 
   pool.sort((a, b) => a.bestTotalBytes - b.bestTotalBytes);
   // Count-ordered palette indices cluster small codes near 0; promote only when very close (<= 0.3%) unless ct3-tsp won
-  if (pool.length > 1 && pool[0].form.colourType === 3 && pool[0].form.label !== 'ct3-count' && pool[0].form.label !== 'ct3-tsp') {
+  if (pool.length > 1 && pool[0].form.colourType === 3 && pool[0].form.label !== 'ct3-count' && pool[0].form.label !== 'ct3-tsp' && pool[0].form.label !== 'ct3-resV') {
     const cntIdx = pool.findIndex((c) => c.form.label === 'ct3-count');
     if (cntIdx > 0 && pool[cntIdx].bestTotalBytes <= Math.floor(pool[0].bestTotalBytes * 1.003)) {
       const [cntCand] = pool.splice(cntIdx, 1);
@@ -1222,7 +1337,7 @@ export function screenCandidates(
     }
   }
   if (pool.length > 1 && pool[0].form.colourType === 0 && pool[0].filterName === '0') {
-    const s36Idx = pool.findIndex((c) => c.form.colourType === 0 && (c.filterName === 'vs36p72' || c.filterName === 'vs8p12bi'));
+    const s36Idx = pool.findIndex((c) => c.form.colourType === 0 && (c.filterName === 'vs36p72' || c.filterName.startsWith('vs8p12bi')));
     if (s36Idx > 0 && pool[s36Idx].bestTotalBytes <= Math.floor(pool[0].bestTotalBytes * 1.015)) {
       const [s36Cand] = pool.splice(s36Idx, 1);
       pool[0] = s36Cand;
