@@ -545,7 +545,7 @@ function findAllMatchesBT3(
   btHead.fill(-1);
 
   const matchStart = new Int32Array(n + 1);
-  let mCap = Math.max(1024, Math.floor(n * 1.5));
+  let mCap = Math.max(1024, n * 2);
   let mLen = new Uint16Array(mCap);
   let mDist = new Uint16Array(mCap);
   let mCount = 0;
@@ -842,7 +842,7 @@ function findBlockSplits(
 }
 
 const BUCKET_LENS = Uint16Array.of(
-  26, 28, 30, 32, 34, 38, 42, 46, 50, 58, 66, 74, 82, 98, 114, 130, 146, 162, 194, 226, 256, 257, 258,
+  12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 38, 42, 46, 50, 58, 66, 74, 82, 98, 114, 130, 146, 162, 194, 226, 256, 257, 258,
 );
 
 /**
@@ -1030,7 +1030,7 @@ function optimizeBlockWithSeed(
             }
           }
         } else {
-          const denseEnd = Math.min(24, lMax);
+          const denseEnd = Math.min(10, lMax);
           for (let l = prevL + 1; l <= denseEnd; l++) {
             const c = dc + lenCostArr[l];
             if (c < dpCost[rel + l]) {
@@ -1050,7 +1050,7 @@ function optimizeBlockWithSeed(
               backDist[rel + l] = d;
             }
           }
-          for (let l = Math.max(prevL + 1, lMax - 2); l <= lMax; l++) {
+          for (let l = Math.max(prevL + 1, lMax - 1); l <= lMax; l++) {
             const c = dc + lenCostArr[l];
             if (c < dpCost[rel + l]) {
               dpCost[rel + l] = c;
@@ -1100,7 +1100,10 @@ function optimizeBlockWithSeed(
       }
     }
 
-    const { dynBits } = selectBestDynamicTrees(curLitFreqs, curDistFreqs);
+    const litLens = huffmanLengths(curLitFreqs, 286, 15);
+    const distLens = huffmanLengths(curDistFreqs, 30, 15);
+    const hdr = prepareDynamicHeader(litLens, distLens);
+    const dynBits = measureBlockBits(curLitFreqs, curDistFreqs, litLens, distLens, hdr.headerBits);
     const fixBits = measureFixedBlockBits(curLitFreqs, curDistFreqs);
     const actualBits = Math.min(dynBits, fixBits);
 
@@ -1232,7 +1235,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
         mDist,
         null,
         null,
-        Math.min(7, opts.iterations),
+        Math.min(5, opts.iterations),
         0x9e3779b9,
         opts.fullSublenLimit,
       );

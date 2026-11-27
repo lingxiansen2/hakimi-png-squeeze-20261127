@@ -44,23 +44,23 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     let btDepth: number;
     let maxBlocks: number;
     if (rawLen <= 1000000) {
-      iterations = isCt3 ? 10 : 7;
-      btDepth = isCt3 ? 56 : 44;
+      iterations = isCt3 ? 8 : 6;
+      btDepth = isCt3 ? 48 : 38;
       maxBlocks = 24;
     } else if (rawLen <= 2000000) {
-      iterations = 6;
-      btDepth = 40;
+      iterations = 5;
+      btDepth = 36;
       maxBlocks = 20;
     } else if (isDense) {
       iterations = 3;
-      btDepth = 28;
+      btDepth = 24;
       maxBlocks = 10;
     } else {
-      iterations = cand.form.bpp <= 3 ? 10 : 6;
-      btDepth = cand.form.bpp <= 3 ? 44 : 36;
-      maxBlocks = cand.form.bpp <= 3 ? 26 : 22;
+      iterations = cand.form.bpp <= 3 ? 8 : 5;
+      btDepth = cand.form.bpp <= 3 ? 36 : 32;
+      maxBlocks = cand.form.bpp <= 3 ? 24 : 20;
     }
-    const fullSublenLimit = rawLen <= 1000000 ? 28 : 14;
+    const fullSublenLimit = rawLen <= 1000000 ? 18 : 10;
     const dualSeed = k === 0 && isCt3;
 
     const zop = zopfliZlib(cand.raw, {
