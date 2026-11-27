@@ -403,7 +403,7 @@ function selectBestDynamicTrees(litFreqs: Int32Array, distFreqs: Int32Array): {
   let bestHdr = prepareDynamicHeader(bestLitLens, bestDistLens);
   let bestBits = measureBlockBits(litFreqs, distFreqs, bestLitLens, bestDistLens, bestHdr.headerBits);
 
-  for (const tol of [0.05, 0.1, 0.18]) {
+  for (const tol of [0.02, 0.05, 0.1, 0.18]) {
     const smL = optimizeHuffmanForRle(litFreqs, 286, tol);
     const smD = optimizeHuffmanForRle(distFreqs, 30, tol);
     const ll = huffmanLengths(smL, 286, 15);
@@ -1089,7 +1089,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
         bEnd,
         null,
         null,
-        Math.min(5, opts.iterations),
+        Math.min(8, opts.iterations),
         0x9e3779b9,
         opts.fullSublenLimit,
       );

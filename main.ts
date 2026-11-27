@@ -20,15 +20,15 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
   const densePhoto = rawLen0 > 2000000 && bestTotal > 240000;
 
   // Deterministic finalist selection:
-  // Trust SCREEN_OPTS (level 6) winner; on ct0 when uniform filter 0 is within 1.5% of a strip filter, prefer filter 0 (better Zopfli global matches, single run).
+  // Trust SCREEN_OPTS (level 6) winner; on <=1M ct0 when uniform filter 0 is within 0.5% of strip/row winner, prefer 0 (faster + cleaner global LZ77).
   const finalists: ScreenedCandidate[] = [candidates[0]];
   if (
+    rawLen0 <= 1000000 &&
     candidates[0].form.colourType === 0 &&
-    candidates[0].isStrip &&
-    rawLen0 <= 1200000
+    candidates[0].isStrip
   ) {
     const f0 = candidates.find((c) => c.form === candidates[0].form && c.filterName === '0');
-    if (f0 !== undefined && f0.bestTotalBytes <= Math.floor(bestTotal * 1.015)) {
+    if (f0 !== undefined && f0.bestTotalBytes <= Math.floor(bestTotal * 1.005)) {
       finalists[0] = f0;
       bestCand = f0;
       bestZlib = f0.bestZlib;
@@ -45,33 +45,34 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     let btDepth: number;
     let maxBlocks: number;
     let fullSublenLimit: number;
-    const dualSeed = false;
+    let dualSeed = false;
     if (rawLen <= 1000000) {
       const denseSmall = !isCt3 && cand.bestTotalBytes > 60000;
-      iterations = 12;
-      btDepth = isCt3 ? (cand.bestTotalBytes < 16000 ? 128 : 96) : (denseSmall ? 64 : 80);
-      maxBlocks = isCt3 ? 4 : (denseSmall ? 20 : 16);
+      iterations = isCt3 ? (cand.bestTotalBytes < 16000 ? 18 : 16) : 16;
+      btDepth = isCt3 ? (cand.bestTotalBytes < 16000 ? 512 : 256) : 256;
+      maxBlocks = isCt3 ? 8 : (denseSmall ? 20 : 16);
       fullSublenLimit = 258;
+      dualSeed = false;
     } else if (rawLen <= 2000000) {
-      iterations = 11;
-      btDepth = 48;
+      iterations = 14;
+      btDepth = 128;
       maxBlocks = 16;
-      fullSublenLimit = 64;
+      fullSublenLimit = 128;
     } else if (isDense) {
       iterations = 4;
-      btDepth = 18;
-      maxBlocks = 10;
-      fullSublenLimit = 10;
+      btDepth = 24;
+      maxBlocks = 12;
+      fullSublenLimit = 12;
     } else if (cand.form.bpp <= 3) {
       const semiDense = cand.bestTotalBytes > 120000;
-      iterations = semiDense ? 16 : 12;
-      btDepth = 64;
-      maxBlocks = semiDense ? 20 : 8;
+      iterations = semiDense ? 20 : 16;
+      btDepth = semiDense ? 384 : 256;
+      maxBlocks = semiDense ? 20 : 16;
       fullSublenLimit = 258;
     } else {
       const midAlpha = cand.bestTotalBytes > 80000;
-      iterations = midAlpha ? 15 : 13;
-      btDepth = midAlpha ? 64 : 96;
+      iterations = midAlpha ? 30 : 14;
+      btDepth = 256;
       maxBlocks = midAlpha ? 20 : 16;
       fullSublenLimit = 258;
     }

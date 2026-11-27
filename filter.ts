@@ -251,7 +251,7 @@ function makePaletteForm(rgba: Uint8Array, entries: PaletteColour[], label: stri
 export function buildForms(rgba: Uint8Array, width: number, height: number, info: PixelAnalysis): ImageForm[] {
   const forms: ImageForm[] = [];
 
-  if (info.colours !== null) {
+  if (info.colours !== null && !(info.grey && info.colours.length >= 160)) {
     const cols = info.colours;
     const byCount = cols.slice().sort((x, y) => {
       const ta = x.a === 255 ? 1 : 0;
@@ -272,8 +272,8 @@ export function buildForms(rgba: Uint8Array, width: number, height: number, info
         const ly = 299 * y.r + 587 * y.g + 114 * y.b;
         return lx - ly || x.word - y.word;
       });
+      forms.push(makePaletteForm(rgba, byLum, 'ct3-lum'));
       const byTsp = buildCooccurrenceOrder(rgba, width, height, cols);
-
       forms.push(makePaletteForm(rgba, byTsp, 'ct3-tsp'));
     }
   }
@@ -534,7 +534,7 @@ function generateVariants(
     if (mode === 'ct3-secondary') return out;
 
     out.push({ name: 'ent24', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitEnt, height, 24), height, rowLen), isStrip: false });
-    out.push({ name: 's24p24', raw: viterbiStrip(mats, height, rowLen, 24, 24, true, 3, 1), isStrip: true });
+    out.push({ name: 'vs12p16', raw: viterbiStrip(mats, height, rowLen, 12, 16, true, 4, 1), isStrip: true });
     return out;
   }
 
@@ -556,14 +556,15 @@ function generateVariants(
     out.push({ name: 'sum0', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitSum, height, 0), height, rowLen), isStrip: false });
   }
 
-  // Contextual Viterbi strip filter selection tuned per image size
+  // Multi-scale contextual filter selection tuned per image size
   if (rawPixels <= 1200000) {
-    out.push({ name: 'vs8p16', raw: viterbiStrip(mats, height, rowLen, 8, 16, true, 4, 2), isStrip: true });
+    out.push({ name: 'r1p4', raw: viterbiStrip(mats, height, rowLen, 1, 4, false, 3, 1), isStrip: true });
+    out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 3, 1), isStrip: true });
   } else if (rawPixels <= 3000000) {
     out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 5, 2), isStrip: true });
   } else {
     out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 5, 2), isStrip: true });
-    out.push({ name: 'vs24p32', raw: viterbiStrip(mats, height, rowLen, 24, 32, true, 5, 1), isStrip: true });
+    out.push({ name: 'vs24p32', raw: viterbiStrip(mats, height, rowLen, 24, 32, true, 5, 2), isStrip: true });
   }
 
   return out;
@@ -625,7 +626,10 @@ export function screenCandidates(
       } else {
         mode = 'channels';
       }
-      variants = generateVariants(mats, width, height, form.bpp, mode);
+      variants =
+        form.label === 'ct3-lum'
+          ? [{ name: '0', raw: mats[0], isStrip: false }, { name: '2', raw: mats[2], isStrip: false }]
+          : generateVariants(mats, width, height, form.bpp, mode);
     }
     const seenHash = new Set<number>();
     const formEntries: typeof prePool = [];
