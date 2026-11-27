@@ -716,6 +716,60 @@ function buildExactUp(mat0: Uint8Array, samples: Uint8Array, height: number, str
   return dupCount >= 4 ? out : null;
 }
 
+/**
+ * Refine 4-row sub-strips against their local 16-row context + 32KB dictionary.
+ */
+function refine4RowContext(
+  mats: Uint8Array[],
+  baseRaw: Uint8Array,
+  height: number,
+  rowLen: number,
+  level = 5,
+): Uint8Array {
+  const raw = baseRaw.slice();
+  const zOpts = { level, memLevel: 6 };
+  for (let y0 = 0; y0 < height; y0 += 4) {
+    const y1 = Math.min(height, y0 + 4);
+    const off0 = y0 * rowLen;
+    const off1 = y1 * rowLen;
+    // Skip 4-row slice when all rows already have filter 0 and zero residuals after prev
+    let hasNz = false;
+    for (let y = y0; y < y1 && !hasNz; y++) {
+      const ro = y * rowLen;
+      for (let i = 1; i < rowLen; i++) {
+        if (raw[ro + i] !== 0) {
+          hasNz = true;
+          break;
+        }
+      }
+    }
+    if (!hasNz) continue;
+    const w0 = Math.max(0, y0 - 6);
+    const w1 = Math.min(height, y1 + 6);
+    const offW0 = w0 * rowLen;
+    const offW1 = w1 * rowLen;
+    const before = raw.subarray(Math.max(0, offW0 - 32768), offW0);
+    const tb = new Uint8Array(offW1 - offW0);
+    tb.set(raw.subarray(offW0, off0), 0);
+    tb.set(raw.subarray(off1, offW1), off1 - offW0);
+    const curF = raw[off0];
+    let bestF = curF;
+    let bestL = Infinity;
+    for (const t of [0, 1, 2, 4]) {
+      tb.set(mats[t].subarray(off0, off1), off0 - offW0);
+      const l = deflateSync(tb, before.length === 0 ? zOpts : { ...zOpts, dictionary: before }).length;
+      if (l < bestL) {
+        bestL = l;
+        bestF = t;
+      }
+    }
+    if (bestF !== curF) {
+      raw.set(mats[bestF].subarray(off0, off1), off0);
+    }
+  }
+  return raw;
+}
+
 function generateVariants(
   mats: Uint8Array[],
   samples: Uint8Array,
@@ -756,8 +810,11 @@ function generateVariants(
     if (mode === 'ct3-secondary') return out;
 
     const exUp = buildExactUp(mats[0], samples, height, stride);
-    if (exUp !== null) out.push({ name: 'exactUp', raw: exUp, isStrip: false });
-    out.push({ name: 'r4p8', raw: viterbiStrip(mats, height, rowLen, 4, 8, true, 3, 1, 2, false), isStrip: true });
+    if (exUp !== null) {
+      out.push({ name: 'exactUp', raw: exUp, isStrip: false });
+    } else {
+      out.push({ name: 'r4p8', raw: viterbiStrip(mats, height, rowLen, 4, 8, true, 3, 1, 2, false), isStrip: true });
+    }
     out.push({ name: 'vs12p16', raw: viterbiStrip(mats, height, rowLen, 12, 16, true, 4, 1, 4, false), isStrip: true });
     return out;
   }
@@ -785,8 +842,8 @@ function generateVariants(
     if (baseEstBytes > 60000) {
       out.push({ name: 'r1p2', raw: viterbiStrip(mats, height, rowLen, 1, 2, false, 4, 1, 0, false), isStrip: true });
     } else {
-      const vs36 = viterbiStrip(mats, height, rowLen, 36, 72, true, 4, 2, 8, false);
-      out.push({ name: 'vs36p72', raw: vs36, isStrip: true });
+      const vs8bi = viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, true);
+      out.push({ name: 'vs8p12bi', raw: vs8bi, isStrip: true });
     }
   } else if (rawPixels <= 3000000) {
     if (baseEstBytes > 300000) {
@@ -800,7 +857,8 @@ function generateVariants(
     if (baseEstBytes > 300000) {
       out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 4, 1, 4, false), isStrip: true });
     } else if (baseEstBytes > 130000) {
-      out.push({ name: 'vs28p36', raw: viterbiStrip(mats, height, rowLen, 28, 36, true, 6, 3, 4, false, constants.Z_FILTERED), isStrip: true });
+      const vs28 = viterbiStrip(mats, height, rowLen, 28, 36, true, 6, 3, 4, false, constants.Z_FILTERED);
+      out.push({ name: 'vs28p36w4', raw: refine4RowContext(mats, vs28, height, rowLen, 5), isStrip: true });
     } else {
       out.push({ name: 'vs8p12', raw: viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false), isStrip: true });
     }
@@ -960,7 +1018,7 @@ export function screenCandidates(
     }
   }
   if (pool.length > 1 && pool[0].form.colourType === 0 && pool[0].filterName === '0') {
-    const s36Idx = pool.findIndex((c) => c.form.colourType === 0 && c.filterName === 'vs36p72');
+    const s36Idx = pool.findIndex((c) => c.form.colourType === 0 && (c.filterName === 'vs36p72' || c.filterName === 'vs8p12bi'));
     if (s36Idx > 0 && pool[s36Idx].bestTotalBytes <= Math.floor(pool[0].bestTotalBytes * 1.015)) {
       const [s36Cand] = pool.splice(s36Idx, 1);
       pool[0] = s36Cand;

@@ -22,14 +22,18 @@ const OP = {
   local_set: 0x21,
   local_tee: 0x22,
   i32_load: 0x28,
+  i64_load: 0x29,
   f64_load: 0x2b,
   i32_load8_u: 0x2d,
   i32_load16_u: 0x2f,
   i32_store: 0x36,
+  i64_store: 0x37,
   f64_store: 0x39,
   i32_store8: 0x3a,
   i32_store16: 0x3b,
+  select: 0x1b,
   i32_const: 0x41,
+  i64_const: 0x42,
   f64_const: 0x44,
   i32_eqz: 0x45,
   i32_eq: 0x46,
@@ -42,6 +46,7 @@ const OP = {
   i32_le_u: 0x4d,
   i32_ge_s: 0x4e,
   i32_ge_u: 0x4f,
+  i64_le_u: 0x58,
   f64_eq: 0x61,
   f64_lt: 0x63,
   f64_gt: 0x64,
@@ -57,6 +62,11 @@ const OP = {
   i32_shl: 0x74,
   i32_shr_s: 0x75,
   i32_shr_u: 0x76,
+  i64_or: 0x84,
+  i64_shl: 0x86,
+  i64_shr_u: 0x88,
+  i32_wrap_i64: 0xa7,
+  i64_extend_i32_u: 0xad,
   f64_add: 0xa0,
   f64_sub: 0xa1,
   f64_mul: 0xa2,
@@ -64,6 +74,7 @@ const OP = {
 } as const;
 
 const VAL_I32 = 0x7f;
+const VAL_I64 = 0x7e;
 const VAL_F64 = 0x7c;
 const TYPE_VOID = 0x40;
 
@@ -118,6 +129,10 @@ class CodeEmit {
     this.c.push(OP.i32_const);
     pushSleb(this.c, v);
   }
+  i64(v: number): void {
+    this.c.push(OP.i64_const);
+    pushSleb(this.c, v);
+  }
   f64(v: number): void {
     this.c.push(OP.f64_const);
     pushF64(this.c, v);
@@ -146,6 +161,10 @@ class CodeEmit {
     this.c.push(OP.i32_load, 2);
     pushUleb(this.c, offset);
   }
+  load64(offset = 0): void {
+    this.c.push(OP.i64_load, 3);
+    pushUleb(this.c, offset);
+  }
   loadF64(offset = 0): void {
     this.c.push(OP.f64_load, 3);
     pushUleb(this.c, offset);
@@ -160,6 +179,10 @@ class CodeEmit {
   }
   store32(offset = 0): void {
     this.c.push(OP.i32_store, 2);
+    pushUleb(this.c, offset);
+  }
+  store64(offset = 0): void {
+    this.c.push(OP.i64_store, 3);
     pushUleb(this.c, offset);
   }
   storeF64(offset = 0): void {
@@ -208,22 +231,26 @@ const HC3_PREV_PTR = HC3_HEAD_PTR + HC3_HEAD_SIZE * 4; // i32[32768] = 131,072 B
 const MSTART_PTR = HC3_PREV_PTR + 32768 * 4; // i32[CHUNK_CAP + 1]
 const MLEN_PTR = MSTART_PTR + (CHUNK_CAP + 1) * 4; // u16[MAX_MATCHES]
 const MDIST_PTR = MLEN_PTR + MAX_MATCHES * 2; // u16[MAX_MATCHES]
-const DP_COST_PTR = (MDIST_PTR + MAX_MATCHES * 2 + 7) & ~7; // f64[CHUNK_CAP + 1] (8-byte aligned)
-const BACK_LEN_PTR = DP_COST_PTR + (CHUNK_CAP + 1) * 8; // u16[CHUNK_CAP + 1] = 1,048,578 B
+const DP_COST_PTR = (MDIST_PTR + MAX_MATCHES * 2 + 7) & ~7; // u32[CHUNK_CAP + 264]
+const BACK_LEN_PTR = DP_COST_PTR + (CHUNK_CAP + 264) * 4; // u16[CHUNK_CAP + 1] = 1,048,578 B
 const BACK_DIST_PTR = BACK_LEN_PTR + (CHUNK_CAP + 1) * 2 + 2; // u16[CHUNK_CAP + 1] = 1,048,578 B
 const BACK_JUMP_PTR = BACK_DIST_PTR + (CHUNK_CAP + 1) * 2 + 2; // i32[CHUNK_CAP + 1] = 2,097,156 B
 const RUN258_LEN_PTR = BACK_JUMP_PTR + (CHUNK_CAP + 1) * 4; // i32[CHUNK_CAP + 1] = 2,097,156 B
-const RUN258_DIST_PTR = RUN258_LEN_PTR + (CHUNK_CAP + 1) * 4; // u8[CHUNK_CAP + 1] = 524,289 B
-const LIT_COST_PTR = (RUN258_DIST_PTR + CHUNK_CAP + 1 + 7) & ~7; // f64[286] = 2,288 B
-const DIST_COST_PTR = LIT_COST_PTR + 286 * 8; // f64[30] = 240 B
-const LEN_COST_PTR = DIST_COST_PTR + 30 * 8; // f64[259] = 2,072 B
-const LEN_TO_SYM_PTR = LEN_COST_PTR + 259 * 8; // u16[259] = 518 B
+const RUN258_DIST_PTR = RUN258_LEN_PTR + (CHUNK_CAP + 1) * 4; // u16[CHUNK_CAP + 1] = 1,048,578 B
+const LIT_COST_PTR = (RUN258_DIST_PTR + (CHUNK_CAP + 1) * 2 + 7) & ~7; // u32[286] = 1,144 B
+const DIST_COST_PTR = LIT_COST_PTR + 286 * 4; // u32[30] = 120 B
+const LEN_COST_PTR = DIST_COST_PTR + 30 * 4; // u32[259] = 1,036 B
+const LEN_TO_SYM_PTR = LEN_COST_PTR + 260 * 4; // u16[259] = 518 B
 const LEN_TO_EBITS_PTR = LEN_TO_SYM_PTR + 260 * 2; // u8[259] = 259 B
 const DIST_TO_SYM_PTR = LEN_TO_EBITS_PTR + 264; // u8[32769]
 const DIST_TO_EBITS_PTR = DIST_TO_SYM_PTR + 32776; // u8[32769]
 const BUCKET_LENS_PTR = (DIST_TO_EBITS_PTR + 32776 + 3) & ~3; // u16[32]
 const PROBE_PTR = BUCKET_LENS_PTR + 64; // i32[16]
-const RAW_BASE_PTR = (PROBE_PTR + 64 + 7) & ~7; // dynamic stream region starts here
+const SYM_START_PTR = PROBE_PTR + 64; // u16[21] (symbols 265..285 starts)
+const SYM_ROW_PTR = SYM_START_PTR + 44; // u16[20] byte row offset ((lvl-1)<<12) in RMQ_PAIR
+const LOG2_PTR = SYM_ROW_PTR + 40; // u8[33]
+const RMQ_PAIR_PTR = (LOG2_PTR + 36 + 7) & ~7; // u64[5 * 512] = 20,480 B ((cost<<32)|pos)
+const RAW_BASE_PTR = (RMQ_PAIR_PTR + 5 * 512 * 8 + 7) & ~7; // dynamic stream region starts here
 
 /**
  * Compile the WASM module once at import time (< 2ms).
@@ -233,7 +260,7 @@ function buildWasmModule(): WebAssembly.Module {
   // type 0: resetHead() -> void
   // type 1: warmAndFindMatchesBT3(rawPtr, rle1Ptr, rleBppPtr, n, bpp, warmStart, bStart, bEnd, maxDepth, numProbes) -> i32 mCount
   // type 2: prepareRun258(B) -> void
-  // type 3: optimizeChunkDP(rawPtr, bStart, B, effFullSublen, numBuckets, minLitCost: f64) -> void
+  // type 3: optimizeChunkDP(rawPtr, bStart, B, minLitCostU32, useRmq, numBuckets) -> void
   const typePayload: number[] = [];
   pushUleb(typePayload, 4);
   // type 0
@@ -242,8 +269,8 @@ function buildWasmModule(): WebAssembly.Module {
   typePayload.push(0x60, 10, ...Array(10).fill(VAL_I32), 1, VAL_I32);
   // type 2: 1 i32 -> 0
   typePayload.push(0x60, 1, VAL_I32, 0);
-  // type 3: 5 i32 + 1 f64 -> 0
-  typePayload.push(0x60, 6, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_F64, 0);
+  // type 3: 6 i32 -> 0
+  typePayload.push(0x60, 6, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, 0);
 
   // Import env.mem (memory min 400 pages = 25.6MB, no max)
   const importPayload: number[] = [];
@@ -1077,319 +1104,526 @@ function buildWasmModule(): WebAssembly.Module {
     f1.get(mCount);
   }
 
-  // ---- Function 2: prepareRun258(B) ----
+  // ---- Function 2: prepareRun258(B) (backward streak length ending at rel) ----
   const f2 = new CodeEmit();
   {
     const B = 0;
     const rel = 1, ms = 2, me = 3, d = 4;
-    f2.get(B); f2.i32(2); f2.op(OP.i32_shl); f2.i32(0); f2.store32(RUN258_LEN_PTR);
-    f2.get(B); f2.i32(0); f2.store8(RUN258_DIST_PTR);
-    f2.get(B); f2.i32(1); f2.op(OP.i32_sub); f2.set(rel);
+    f2.i32(0); f2.set(rel);
     f2.block(() => {
       f2.loop(() => {
-        f2.get(rel); f2.i32(0); f2.op(OP.i32_lt_s); f2.brIf(1);
+        f2.get(rel); f2.get(B); f2.op(OP.i32_ge_s); f2.brIf(1);
         f2.get(rel); f2.i32(2); f2.op(OP.i32_shl); f2.load32(MSTART_PTR); f2.set(ms);
         f2.get(rel); f2.i32(1); f2.op(OP.i32_add); f2.i32(2); f2.op(OP.i32_shl); f2.load32(MSTART_PTR); f2.set(me);
 
-        f2.i32(0); f2.set(d);
         f2.get(me); f2.get(ms); f2.op(OP.i32_sub); f2.i32(1); f2.op(OP.i32_eq);
-        f2.if_(() => {
-          f2.get(ms); f2.i32(1); f2.op(OP.i32_shl); f2.load16u(MLEN_PTR); f2.i32(258); f2.op(OP.i32_eq);
-          f2.if_(() => {
-            f2.get(ms); f2.i32(1); f2.op(OP.i32_shl); f2.load16u(MDIST_PTR); f2.tee(d);
-            f2.i32(4); f2.op(OP.i32_le_s);
+        f2.if_(
+          () => {
+            f2.get(ms); f2.i32(1); f2.op(OP.i32_shl); f2.load16u(MLEN_PTR); f2.i32(258); f2.op(OP.i32_eq);
             f2.if_(
               () => {
-                f2.get(rel); f2.get(d); f2.store8(RUN258_DIST_PTR);
+                f2.get(ms); f2.i32(1); f2.op(OP.i32_shl); f2.load16u(MDIST_PTR); f2.set(d);
+                f2.get(rel); f2.i32(1); f2.op(OP.i32_shl); f2.get(d); f2.store16(RUN258_DIST_PTR);
                 f2.get(rel); f2.i32(2); f2.op(OP.i32_shl);
-                f2.get(rel); f2.i32(1); f2.op(OP.i32_add); f2.load8u(RUN258_DIST_PTR);
-                f2.get(d);
-                f2.op(OP.i32_eq);
+                f2.get(rel); f2.i32(0); f2.op(OP.i32_gt_s);
                 f2.if_(
                   () => {
-                    f2.get(rel); f2.i32(1); f2.op(OP.i32_add); f2.i32(2); f2.op(OP.i32_shl);
-                    f2.load32(RUN258_LEN_PTR); f2.i32(1); f2.op(OP.i32_add); f2.set(ms);
+                    f2.get(rel); f2.i32(1); f2.op(OP.i32_sub); f2.i32(1); f2.op(OP.i32_shl); f2.load16u(RUN258_DIST_PTR);
+                    f2.get(d); f2.op(OP.i32_eq);
+                    f2.if_(
+                      () => {
+                        f2.get(rel); f2.i32(1); f2.op(OP.i32_sub); f2.i32(2); f2.op(OP.i32_shl);
+                        f2.load32(RUN258_LEN_PTR); f2.i32(1); f2.op(OP.i32_add); f2.set(ms);
+                      },
+                      () => { f2.i32(1); f2.set(ms); },
+                    );
                   },
                   () => { f2.i32(1); f2.set(ms); },
                 );
-                f2.get(ms);
-                f2.store32(RUN258_LEN_PTR);
+                f2.get(ms); f2.store32(RUN258_LEN_PTR);
               },
               () => {
-                f2.get(rel); f2.i32(0); f2.store8(RUN258_DIST_PTR);
+                f2.get(rel); f2.i32(1); f2.op(OP.i32_shl); f2.i32(0); f2.store16(RUN258_DIST_PTR);
                 f2.get(rel); f2.i32(2); f2.op(OP.i32_shl); f2.i32(0); f2.store32(RUN258_LEN_PTR);
               },
             );
-          }, () => {
-            f2.get(rel); f2.i32(0); f2.store8(RUN258_DIST_PTR);
+          },
+          () => {
+            f2.get(rel); f2.i32(1); f2.op(OP.i32_shl); f2.i32(0); f2.store16(RUN258_DIST_PTR);
             f2.get(rel); f2.i32(2); f2.op(OP.i32_shl); f2.i32(0); f2.store32(RUN258_LEN_PTR);
-          });
-        }, () => {
-          f2.get(rel); f2.i32(0); f2.store8(RUN258_DIST_PTR);
-          f2.get(rel); f2.i32(2); f2.op(OP.i32_shl); f2.i32(0); f2.store32(RUN258_LEN_PTR);
-        });
+          },
+        );
 
-        f2.get(rel); f2.i32(1); f2.op(OP.i32_sub); f2.set(rel);
+        f2.get(rel); f2.i32(1); f2.op(OP.i32_add); f2.set(rel);
         f2.br(0);
       });
     });
   }
 
-  // ---- Function 3: optimizeDP(rawPtr, bStart, B, effFullSublen, numBuckets, minLitCost) ----
+  // ---- Function 3: optimizeDP(rawPtr, bStart, B, minLitCostU32, useRmq, numBuckets) ----
+  // u32 fixed-point Backward DP: exact O(1) 5-level Ring-RMQ (useRmq=1) or fast bucket sublen (useRmq=0)
   const f3 = new CodeEmit();
   {
-    const rawPtr = 0, bStart = 1, B = 2, effFullSublen = 3, numBuckets = 4, minLitCost = 5;
-    // Locals i32: 6..25, f64: 26..33
-    const rel = 6, rLen = 7, d0 = 8, q = 9, endHead = 10, E = 11, k = 12, steps = 13, qDest = 14;
-    const ms = 15, me = 16, lastLen = 17, lastDist = 18, prevL = 19, m = 20, lMax = 21, d = 22;
-    const l = 23, denseEnd = 24, bi = 25;
-    const base = 26, cLit = 27, dc = 28, c = 29, c258 = 30, c257 = 31, c3 = 32;
-
-    const relaxEdge = (posExpr: () => void, costLocal: number, lenExpr: () => void, distExpr: () => void, clearJump: boolean) => {
-      f3.get(costLocal);
-      posExpr(); f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(DP_COST_PTR);
-      f3.op(OP.f64_lt);
-      f3.if_(() => {
-        posExpr(); f3.i32(3); f3.op(OP.i32_shl); f3.get(costLocal); f3.storeF64(DP_COST_PTR);
-        posExpr(); f3.i32(1); f3.op(OP.i32_shl); lenExpr(); f3.store16(BACK_LEN_PTR);
-        posExpr(); f3.i32(1); f3.op(OP.i32_shl); distExpr(); f3.store16(BACK_DIST_PTR);
-        if (clearJump) {
-          posExpr(); f3.i32(2); f3.op(OP.i32_shl); f3.i32(0); f3.store32(BACK_JUMP_PTR);
-        }
-      });
-    };
+    const rawPtr = 0, bStart = 1, B = 2, minLitCost = 3, useRmq = 4, numBuckets = 5;
+    const rel = 6, q = 7, rLen = 8, d0 = 9, dc = 10, c = 11, bestC = 12, bestL = 13, bestD = 14;
+    const ms = 15, me = 16, m = 17, prevL = 18, lMax = 19, d = 20, symIdx = 21, sLo = 22, sHi = 23;
+    const a = 24, b = 25, winLen = 26, lvl = 27, k = 28, rowBase = 29, idxA = 30, idxB = 31;
+    const cA = 32, cB = 33, S = 34, tailEnd = 35, steps = 36, qDest = 37, c258 = 38, c257 = 39, c3 = 40;
+    const bi = 41, l = 42;
+    const pA = 43, pB = 44;
 
     const distCostExpr = (dExpr: () => void) => {
-      // distCost[DIST_TO_SYM[d]] + DIST_TO_EBITS[d]
-      dExpr(); f3.load8u(DIST_TO_SYM_PTR); f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(DIST_COST_PTR);
-      dExpr(); f3.load8u(DIST_TO_EBITS_PTR); f3.op(OP.f64_convert_i32_s);
-      f3.op(OP.f64_add);
+      dExpr(); f3.load8u(DIST_TO_SYM_PTR); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DIST_COST_PTR);
+      dExpr(); f3.load8u(DIST_TO_EBITS_PTR); f3.i32(8); f3.op(OP.i32_shl);
+      f3.op(OP.i32_add);
     };
 
-    // Init dpCost[0..B] = 1e30, backJump[0..B] = 0
+    const updateRmq = (posLocal: number) => {
+      f3.get(posLocal); f3.i32(511); f3.op(OP.i32_and); f3.i32(3); f3.op(OP.i32_shl); f3.set(idxA);
+      // pA = (dpCost[pos] << 32) | pos
+      f3.get(posLocal); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+      f3.op(OP.i64_extend_i32_u); f3.i64(32); f3.op(OP.i64_shl);
+      f3.get(posLocal); f3.op(OP.i64_extend_i32_u); f3.op(OP.i64_or); f3.set(pA);
+      // pB = (dpCost[pos+1] << 32) | (pos+1)
+      f3.get(posLocal); f3.i32(1); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+      f3.op(OP.i64_extend_i32_u); f3.i64(32); f3.op(OP.i64_shl);
+      f3.get(posLocal); f3.i32(1); f3.op(OP.i32_add); f3.op(OP.i64_extend_i32_u); f3.op(OP.i64_or); f3.set(pB);
+
+      f3.get(idxA);
+      f3.get(pA); f3.get(pB); f3.get(pA); f3.get(pB); f3.op(OP.i64_le_u); f3.op(OP.select);
+      f3.store64(RMQ_PAIR_PTR);
+
+      for (let lv = 1; lv <= 4; lv++) {
+        const step = 1 << lv;
+        const prevOff = (lv - 1) << 12;
+        const curOff = lv << 12;
+        f3.get(posLocal); f3.i32(step); f3.op(OP.i32_add); f3.i32(511); f3.op(OP.i32_and); f3.i32(3); f3.op(OP.i32_shl); f3.set(idxB);
+        f3.get(idxA); f3.load64(RMQ_PAIR_PTR + prevOff); f3.set(pA);
+        f3.get(idxB); f3.load64(RMQ_PAIR_PTR + prevOff); f3.set(pB);
+        f3.get(idxA);
+        f3.get(pA); f3.get(pB); f3.get(pA); f3.get(pB); f3.op(OP.i64_le_u); f3.op(OP.select);
+        f3.store64(RMQ_PAIR_PTR + curOff);
+      }
+    };
+
+    // Init backJump[0..B] = 0
     f3.i32(0); f3.set(rel);
     f3.block(() => {
       f3.loop(() => {
         f3.get(rel); f3.get(B); f3.op(OP.i32_gt_s); f3.brIf(1);
-        f3.get(rel); f3.i32(3); f3.op(OP.i32_shl); f3.f64(1e30); f3.storeF64(DP_COST_PTR);
         f3.get(rel); f3.i32(2); f3.op(OP.i32_shl); f3.i32(0); f3.store32(BACK_JUMP_PTR);
         f3.get(rel); f3.i32(1); f3.op(OP.i32_add); f3.set(rel);
         f3.br(0);
       });
     });
-    f3.i32(0); f3.f64(0.0); f3.storeF64(DP_COST_PTR);
 
-    f3.i32(0); f3.set(rel);
+    // Init dpCost[B+1 .. B+260] = 0xffffffff and (if useRmq) RMQ[B+32 .. B]
+    f3.get(B); f3.i32(1); f3.op(OP.i32_add); f3.set(rel);
     f3.block(() => {
       f3.loop(() => {
-        f3.get(rel); f3.get(B); f3.op(OP.i32_ge_s); f3.brIf(1);
+        f3.get(rel); f3.get(B); f3.i32(260); f3.op(OP.i32_add); f3.op(OP.i32_gt_s); f3.brIf(1);
+        f3.get(rel); f3.i32(2); f3.op(OP.i32_shl); f3.i32(-1); f3.store32(DP_COST_PTR);
+        f3.get(rel); f3.i32(1); f3.op(OP.i32_add); f3.set(rel);
+        f3.br(0);
+      });
+    });
+    f3.get(B); f3.i32(2); f3.op(OP.i32_shl); f3.i32(0); f3.store32(DP_COST_PTR);
+    f3.get(useRmq); f3.i32(0); f3.op(OP.i32_ne);
+    f3.if_(() => {
+      f3.get(B); f3.i32(32); f3.op(OP.i32_add); f3.set(q);
+      f3.block(() => {
+        f3.loop(() => {
+          f3.get(q); f3.get(B); f3.op(OP.i32_lt_s); f3.brIf(1);
+          updateRmq(q);
+          f3.get(q); f3.i32(1); f3.op(OP.i32_sub); f3.set(q);
+          f3.br(0);
+        });
+      });
+    });
+
+    // Backward DP loop: rel = B - 1 down to 0
+    f3.get(B); f3.i32(1); f3.op(OP.i32_sub); f3.set(rel);
+    f3.block(() => {
+      f3.loop(() => {
+        f3.get(rel); f3.i32(0); f3.op(OP.i32_lt_s); f3.brIf(1);
 
         f3.block(() => {
-          // Run258 plateau skip
-          f3.get(rel); f3.i32(2); f3.op(OP.i32_shl); f3.load32(RUN258_LEN_PTR); f3.tee(rLen);
-          f3.i32(780); f3.op(OP.i32_ge_s);
+          // Run258 backward streak plateau skip (rLen >= 1040 && rel + 258 <= B)
+          f3.get(rel); f3.i32(258); f3.op(OP.i32_add); f3.get(B); f3.op(OP.i32_le_s);
           f3.if_(() => {
-            f3.get(rel); f3.load8u(RUN258_DIST_PTR); f3.set(d0);
-            distCostExpr(() => f3.get(d0)); f3.set(dc);
-            f3.get(dc); f3.i32(258 * 8); f3.loadF64(LEN_COST_PTR); f3.op(OP.f64_add); f3.set(c258);
-            f3.get(dc); f3.i32(257 * 8); f3.loadF64(LEN_COST_PTR); f3.op(OP.f64_add); f3.set(c257);
-            f3.get(dc); f3.i32(3 * 8); f3.loadF64(LEN_COST_PTR); f3.op(OP.f64_add); f3.set(c3);
-
-            f3.get(c258); f3.get(minLitCost); f3.f64(258.0); f3.op(OP.f64_mul); f3.op(OP.f64_le);
+            f3.get(rel); f3.i32(2); f3.op(OP.i32_shl); f3.load32(RUN258_LEN_PTR); f3.tee(rLen);
+            f3.i32(1040); f3.op(OP.i32_ge_s);
             f3.if_(() => {
-              f3.get(c258); f3.f64(257.0); f3.op(OP.f64_mul);
-              f3.get(c257); f3.f64(258.0); f3.op(OP.f64_mul);
-              f3.op(OP.f64_le);
+              f3.get(rel); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(RUN258_DIST_PTR); f3.set(d0);
+              distCostExpr(() => f3.get(d0)); f3.set(dc);
+              f3.get(dc); f3.i32(258 * 4); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add); f3.set(c258);
+              f3.get(dc); f3.i32(257 * 4); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add); f3.set(c257);
+              f3.get(dc); f3.i32(3 * 4); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add); f3.set(c3);
+
+              f3.get(c258); f3.get(minLitCost); f3.i32(258); f3.op(OP.i32_mul); f3.op(OP.i32_le_u);
               f3.if_(() => {
-                f3.get(c258); f3.f64(3.0); f3.op(OP.f64_mul);
-                f3.get(c3); f3.f64(258.0); f3.op(OP.f64_mul);
-                f3.op(OP.f64_le);
+                f3.get(c258); f3.i32(257); f3.op(OP.i32_mul);
+                f3.get(c257); f3.i32(258); f3.op(OP.i32_mul);
+                f3.op(OP.i32_le_u);
                 f3.if_(() => {
-                  f3.get(rel); f3.i32(516); f3.op(OP.i32_add); f3.set(endHead);
-                  f3.get(rel); f3.set(q);
-                  f3.block(() => {
-                    f3.loop(() => {
-                      f3.get(q); f3.get(endHead); f3.op(OP.i32_ge_s); f3.brIf(1);
-                      f3.get(q); f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(DP_COST_PTR); f3.set(base);
-                      // lit
-                      f3.get(base);
-                      f3.get(rawPtr); f3.get(bStart); f3.get(q); f3.op(OP.i32_add); f3.op(OP.i32_add); f3.load8u(0);
-                      f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(LIT_COST_PTR);
-                      f3.op(OP.f64_add); f3.set(cLit);
-                      relaxEdge(() => { f3.get(q); f3.i32(1); f3.op(OP.i32_add); }, cLit, () => f3.i32(1), () => f3.i32(0), false);
-                      // 258
-                      f3.get(base); f3.get(c258); f3.op(OP.f64_add); f3.set(c);
-                      relaxEdge(() => { f3.get(q); f3.i32(258); f3.op(OP.i32_add); }, c, () => f3.i32(258), () => f3.get(d0), false);
-                      // 257
-                      f3.get(base); f3.get(c257); f3.op(OP.f64_add); f3.set(c);
-                      relaxEdge(() => { f3.get(q); f3.i32(257); f3.op(OP.i32_add); }, c, () => f3.i32(257), () => f3.get(d0), false);
-                      // 3
-                      f3.get(base); f3.get(c3); f3.op(OP.f64_add); f3.set(c);
-                      relaxEdge(() => { f3.get(q); f3.i32(3); f3.op(OP.i32_add); }, c, () => f3.i32(3), () => f3.get(d0), false);
+                  f3.get(c258); f3.i32(3); f3.op(OP.i32_mul);
+                  f3.get(c3); f3.i32(258); f3.op(OP.i32_mul);
+                  f3.op(OP.i32_le_u);
+                  f3.if_(() => {
+                    f3.get(rel); f3.get(rLen); f3.op(OP.i32_sub); f3.i32(1); f3.op(OP.i32_add); f3.set(S);
+                    f3.get(rel); f3.i32(515); f3.op(OP.i32_sub); f3.set(tailEnd);
 
-                      f3.get(q); f3.i32(1); f3.op(OP.i32_add); f3.set(q);
-                      f3.br(0);
+                    // Step 1: exact 4-edge DP over right tail q = rel down to tailEnd
+                    f3.get(rel); f3.set(q);
+                    f3.block(() => {
+                      f3.loop(() => {
+                        f3.get(q); f3.get(tailEnd); f3.op(OP.i32_lt_s); f3.brIf(1);
+                        f3.get(rawPtr); f3.get(bStart); f3.get(q); f3.op(OP.i32_add); f3.op(OP.i32_add); f3.load8u(0);
+                        f3.i32(2); f3.op(OP.i32_shl); f3.load32(LIT_COST_PTR);
+                        f3.get(q); f3.i32(1); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                        f3.op(OP.i32_add); f3.set(bestC);
+                        f3.i32(1); f3.set(bestL);
+                        f3.i32(0); f3.set(bestD);
+
+                        f3.get(c258); f3.get(q); f3.i32(258); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR); f3.op(OP.i32_add); f3.set(c);
+                        f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                        f3.if_(() => { f3.get(c); f3.set(bestC); f3.i32(258); f3.set(bestL); f3.get(d0); f3.set(bestD); });
+
+                        f3.get(c257); f3.get(q); f3.i32(257); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR); f3.op(OP.i32_add); f3.set(c);
+                        f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                        f3.if_(() => { f3.get(c); f3.set(bestC); f3.i32(257); f3.set(bestL); f3.get(d0); f3.set(bestD); });
+
+                        f3.get(c3); f3.get(q); f3.i32(3); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR); f3.op(OP.i32_add); f3.set(c);
+                        f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                        f3.if_(() => { f3.get(c); f3.set(bestC); f3.i32(3); f3.set(bestL); f3.get(d0); f3.set(bestD); });
+
+                        f3.get(q); f3.i32(2); f3.op(OP.i32_shl); f3.get(bestC); f3.store32(DP_COST_PTR);
+                        f3.get(q); f3.i32(1); f3.op(OP.i32_shl); f3.get(bestL); f3.store16(BACK_LEN_PTR);
+                        f3.get(q); f3.i32(1); f3.op(OP.i32_shl); f3.get(bestD); f3.store16(BACK_DIST_PTR);
+                        f3.get(useRmq); f3.i32(0); f3.op(OP.i32_ne);
+                        f3.if_(() => { updateRmq(q); });
+
+                        f3.get(q); f3.i32(1); f3.op(OP.i32_sub); f3.set(q);
+                        f3.br(0);
+                      });
                     });
-                  });
 
-                  f3.get(rel); f3.get(rLen); f3.op(OP.i32_add); f3.set(E);
-                  f3.i32(0); f3.set(k);
-                  f3.block(() => {
-                    f3.loop(() => {
-                      f3.get(k); f3.i32(258); f3.op(OP.i32_ge_s); f3.brIf(1);
-                      f3.get(rel); f3.i32(258); f3.op(OP.i32_add); f3.get(k); f3.op(OP.i32_add); f3.set(q);
-                      f3.get(E); f3.i32(1); f3.op(OP.i32_sub); f3.get(q); f3.op(OP.i32_sub);
-                      f3.i32(258); f3.op(OP.i32_div_s); f3.set(steps);
-                      f3.get(q); f3.get(steps); f3.i32(258); f3.op(OP.i32_mul); f3.op(OP.i32_add); f3.set(qDest);
-                      f3.get(q); f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(DP_COST_PTR);
-                      f3.get(steps); f3.op(OP.f64_convert_i32_s); f3.get(c258); f3.op(OP.f64_mul);
-                      f3.op(OP.f64_add); f3.set(c);
-                      f3.get(c); f3.get(qDest); f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(DP_COST_PTR); f3.op(OP.f64_lt);
-                      f3.if_(() => {
-                        f3.get(qDest); f3.i32(3); f3.op(OP.i32_shl); f3.get(c); f3.storeF64(DP_COST_PTR);
+                    // Step 2: jump all 258 residues to [S..S+257] and [S+258..S+515]
+                    f3.i32(0); f3.set(k);
+                    f3.block(() => {
+                      f3.loop(() => {
+                        f3.get(k); f3.i32(258); f3.op(OP.i32_ge_s); f3.brIf(1);
+                        f3.get(tailEnd); f3.get(k); f3.op(OP.i32_add); f3.set(q);
+                        f3.get(q); f3.get(S); f3.op(OP.i32_sub); f3.i32(258); f3.op(OP.i32_div_s); f3.set(steps);
+                        f3.get(q); f3.get(steps); f3.i32(258); f3.op(OP.i32_mul); f3.op(OP.i32_sub); f3.set(qDest);
+
+                        f3.get(q); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                        f3.get(steps); f3.get(c258); f3.op(OP.i32_mul); f3.op(OP.i32_add); f3.set(c);
+                        f3.get(qDest); f3.i32(2); f3.op(OP.i32_shl); f3.get(c); f3.store32(DP_COST_PTR);
                         f3.get(qDest); f3.i32(1); f3.op(OP.i32_shl); f3.i32(258); f3.store16(BACK_LEN_PTR);
                         f3.get(qDest); f3.i32(1); f3.op(OP.i32_shl); f3.get(d0); f3.store16(BACK_DIST_PTR);
                         f3.get(qDest); f3.i32(2); f3.op(OP.i32_shl); f3.get(steps); f3.store32(BACK_JUMP_PTR);
-                      });
-                      f3.get(k); f3.i32(1); f3.op(OP.i32_add); f3.set(k);
-                      f3.br(0);
-                    });
-                  });
 
-                  f3.get(E); f3.i32(259); f3.op(OP.i32_sub); f3.set(rel);
-                  f3.br(4);
+                        f3.get(qDest); f3.i32(258); f3.op(OP.i32_add); f3.set(qDest);
+                        f3.get(steps); f3.i32(1); f3.op(OP.i32_sub); f3.set(steps);
+                        f3.get(q); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                        f3.get(steps); f3.get(c258); f3.op(OP.i32_mul); f3.op(OP.i32_add); f3.set(c);
+                        f3.get(qDest); f3.i32(2); f3.op(OP.i32_shl); f3.get(c); f3.store32(DP_COST_PTR);
+                        f3.get(qDest); f3.i32(1); f3.op(OP.i32_shl); f3.i32(258); f3.store16(BACK_LEN_PTR);
+                        f3.get(qDest); f3.i32(1); f3.op(OP.i32_shl); f3.get(d0); f3.store16(BACK_DIST_PTR);
+                        f3.get(qDest); f3.i32(2); f3.op(OP.i32_shl); f3.get(steps); f3.store32(BACK_JUMP_PTR);
+
+                        f3.get(k); f3.i32(1); f3.op(OP.i32_add); f3.set(k);
+                        f3.br(0);
+                      });
+                    });
+
+                    // Step 3: refine S+257 down to S
+                    f3.get(S); f3.i32(257); f3.op(OP.i32_add); f3.set(q);
+                    f3.block(() => {
+                      f3.loop(() => {
+                        f3.get(q); f3.get(S); f3.op(OP.i32_lt_s); f3.brIf(1);
+                        f3.get(q); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR); f3.set(bestC);
+
+                        f3.get(rawPtr); f3.get(bStart); f3.get(q); f3.op(OP.i32_add); f3.op(OP.i32_add); f3.load8u(0);
+                        f3.i32(2); f3.op(OP.i32_shl); f3.load32(LIT_COST_PTR);
+                        f3.get(q); f3.i32(1); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                        f3.op(OP.i32_add); f3.set(c);
+                        f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                        f3.if_(() => {
+                          f3.get(c); f3.set(bestC);
+                          f3.get(q); f3.i32(2); f3.op(OP.i32_shl); f3.get(c); f3.store32(DP_COST_PTR);
+                          f3.get(q); f3.i32(1); f3.op(OP.i32_shl); f3.i32(1); f3.store16(BACK_LEN_PTR);
+                          f3.get(q); f3.i32(1); f3.op(OP.i32_shl); f3.i32(0); f3.store16(BACK_DIST_PTR);
+                          f3.get(q); f3.i32(2); f3.op(OP.i32_shl); f3.i32(0); f3.store32(BACK_JUMP_PTR);
+                        });
+
+                        f3.get(c3); f3.get(q); f3.i32(3); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR); f3.op(OP.i32_add); f3.set(c);
+                        f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                        f3.if_(() => {
+                          f3.get(c); f3.set(bestC);
+                          f3.get(q); f3.i32(2); f3.op(OP.i32_shl); f3.get(c); f3.store32(DP_COST_PTR);
+                          f3.get(q); f3.i32(1); f3.op(OP.i32_shl); f3.i32(3); f3.store16(BACK_LEN_PTR);
+                          f3.get(q); f3.i32(1); f3.op(OP.i32_shl); f3.get(d0); f3.store16(BACK_DIST_PTR);
+                          f3.get(q); f3.i32(2); f3.op(OP.i32_shl); f3.i32(0); f3.store32(BACK_JUMP_PTR);
+                        });
+
+                        f3.get(c257); f3.get(q); f3.i32(257); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR); f3.op(OP.i32_add); f3.set(c);
+                        f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                        f3.if_(() => {
+                          f3.get(c); f3.set(bestC);
+                          f3.get(q); f3.i32(2); f3.op(OP.i32_shl); f3.get(c); f3.store32(DP_COST_PTR);
+                          f3.get(q); f3.i32(1); f3.op(OP.i32_shl); f3.i32(257); f3.store16(BACK_LEN_PTR);
+                          f3.get(q); f3.i32(1); f3.op(OP.i32_shl); f3.get(d0); f3.store16(BACK_DIST_PTR);
+                          f3.get(q); f3.i32(2); f3.op(OP.i32_shl); f3.i32(0); f3.store32(BACK_JUMP_PTR);
+                        });
+                        f3.get(useRmq); f3.i32(0); f3.op(OP.i32_ne);
+                        f3.if_(() => { updateRmq(q); });
+                        f3.get(q); f3.i32(1); f3.op(OP.i32_sub); f3.set(q);
+                        f3.br(0);
+                      });
+                    });
+
+                    f3.get(S); f3.set(rel);
+                    f3.br(5);
+                  });
                 });
               });
             });
           });
 
-          // Normal literal transition
-          f3.get(rel); f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(DP_COST_PTR); f3.set(base);
-          f3.get(base);
+          // Fast single-258-RLE check for runs 2..1039 (d <= 4, both rel & rel+1 share identical 258-match)
+          f3.get(rel); f3.i32(259); f3.op(OP.i32_add); f3.get(B); f3.op(OP.i32_le_s);
+          f3.if_(() => {
+            f3.get(rel); f3.i32(2); f3.op(OP.i32_shl); f3.load32(RUN258_LEN_PTR); f3.i32(1); f3.op(OP.i32_ge_s);
+            f3.if_(() => {
+              f3.get(rel); f3.i32(1); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(RUN258_LEN_PTR); f3.i32(1); f3.op(OP.i32_gt_s);
+              f3.if_(() => {
+                f3.get(rel); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(RUN258_DIST_PTR); f3.tee(d0);
+                f3.i32(4); f3.op(OP.i32_le_s);
+                f3.if_(() => {
+                distCostExpr(() => f3.get(d0)); f3.set(dc);
+
+                f3.get(rawPtr); f3.get(bStart); f3.get(rel); f3.op(OP.i32_add); f3.op(OP.i32_add); f3.load8u(0);
+                f3.i32(2); f3.op(OP.i32_shl); f3.load32(LIT_COST_PTR);
+                f3.get(rel); f3.i32(1); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                f3.op(OP.i32_add); f3.set(bestC);
+                f3.i32(1); f3.set(bestL);
+                f3.i32(0); f3.set(bestD);
+
+                f3.get(dc); f3.i32(258 * 4); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add);
+                f3.get(rel); f3.i32(258); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                f3.op(OP.i32_add); f3.set(c);
+                f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                f3.if_(() => { f3.get(c); f3.set(bestC); f3.i32(258); f3.set(bestL); f3.get(d0); f3.set(bestD); });
+
+                f3.get(dc); f3.i32(257 * 4); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add);
+                f3.get(rel); f3.i32(257); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                f3.op(OP.i32_add); f3.set(c);
+                f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                f3.if_(() => { f3.get(c); f3.set(bestC); f3.i32(257); f3.set(bestL); f3.get(d0); f3.set(bestD); });
+
+                f3.get(dc); f3.i32(3 * 4); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add);
+                f3.get(rel); f3.i32(3); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                f3.op(OP.i32_add); f3.set(c);
+                f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                f3.if_(() => { f3.get(c); f3.set(bestC); f3.i32(3); f3.set(bestL); f3.get(d0); f3.set(bestD); });
+
+                f3.get(rel); f3.i32(2); f3.op(OP.i32_shl); f3.get(bestC); f3.store32(DP_COST_PTR);
+                f3.get(rel); f3.i32(1); f3.op(OP.i32_shl); f3.get(bestL); f3.store16(BACK_LEN_PTR);
+                f3.get(rel); f3.i32(1); f3.op(OP.i32_shl); f3.get(bestD); f3.store16(BACK_DIST_PTR);
+                f3.get(useRmq); f3.i32(0); f3.op(OP.i32_ne);
+                f3.if_(() => { updateRmq(rel); });
+                f3.br(4);
+                });
+              });
+            });
+          });
+
+          // Literal transition
           f3.get(rawPtr); f3.get(bStart); f3.get(rel); f3.op(OP.i32_add); f3.op(OP.i32_add); f3.load8u(0);
-          f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(LIT_COST_PTR);
-          f3.op(OP.f64_add); f3.set(cLit);
-          relaxEdge(() => { f3.get(rel); f3.i32(1); f3.op(OP.i32_add); }, cLit, () => f3.i32(1), () => f3.i32(0), true);
+          f3.i32(2); f3.op(OP.i32_shl); f3.load32(LIT_COST_PTR);
+          f3.get(rel); f3.i32(1); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+          f3.op(OP.i32_add); f3.set(bestC);
+          f3.i32(1); f3.set(bestL);
+          f3.i32(0); f3.set(bestD);
 
           f3.get(rel); f3.i32(2); f3.op(OP.i32_shl); f3.load32(MSTART_PTR); f3.set(ms);
           f3.get(rel); f3.i32(1); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(MSTART_PTR); f3.set(me);
-          f3.get(ms); f3.get(me); f3.op(OP.i32_eq); f3.brIf(0);
 
-          // Fast single-258-RLE check
-          f3.get(me); f3.get(ms); f3.op(OP.i32_sub); f3.i32(1); f3.op(OP.i32_eq);
+          f3.get(ms); f3.get(me); f3.op(OP.i32_lt_s);
           f3.if_(() => {
-            f3.get(ms); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MLEN_PTR); f3.tee(lastLen); f3.i32(258); f3.op(OP.i32_eq);
-            f3.if_(() => {
-              f3.get(ms); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MDIST_PTR); f3.tee(lastDist); f3.i32(4); f3.op(OP.i32_le_s);
-              f3.if_(() => {
-                f3.get(rel); f3.i32(1); f3.op(OP.i32_add); f3.get(B); f3.op(OP.i32_lt_s);
-                f3.if_(() => {
-                  f3.get(rel); f3.i32(2); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(MSTART_PTR);
-                  f3.get(me);
-                  f3.op(OP.i32_sub); f3.i32(1); f3.op(OP.i32_eq);
-                  f3.if_(() => {
-                    f3.get(me); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MLEN_PTR); f3.i32(258); f3.op(OP.i32_eq);
+            f3.i32(2); f3.set(prevL);
+            f3.i32(0); f3.set(symIdx);
+            f3.get(ms); f3.set(m);
+            f3.block(() => {
+              f3.loop(() => {
+                f3.get(m); f3.get(me); f3.op(OP.i32_ge_s); f3.brIf(1);
+                f3.get(m); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MLEN_PTR); f3.set(lMax);
+                f3.get(m); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MDIST_PTR); f3.set(d);
+                distCostExpr(() => f3.get(d)); f3.set(dc);
+
+                // Lengths 3..10 directly via dpCost[rel + l]
+                f3.block(() => {
+                  f3.loop(() => {
+                    f3.get(prevL); f3.i32(10); f3.op(OP.i32_ge_s); f3.brIf(1);
+                    f3.get(prevL); f3.get(lMax); f3.op(OP.i32_ge_s); f3.brIf(1);
+                    f3.get(prevL); f3.i32(1); f3.op(OP.i32_add); f3.set(prevL);
+                    f3.get(dc);
+                    f3.get(prevL); f3.i32(2); f3.op(OP.i32_shl); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add);
+                    f3.get(rel); f3.get(prevL); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                    f3.op(OP.i32_add); f3.set(c);
+                    f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
                     f3.if_(() => {
-                      f3.get(me); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MDIST_PTR); f3.i32(4); f3.op(OP.i32_le_s);
-                      f3.if_(() => {
-                        f3.get(base); distCostExpr(() => f3.get(lastDist)); f3.op(OP.f64_add); f3.set(dc);
-                        f3.get(dc); f3.i32(258 * 8); f3.loadF64(LEN_COST_PTR); f3.op(OP.f64_add); f3.set(c);
-                        relaxEdge(() => { f3.get(rel); f3.i32(258); f3.op(OP.i32_add); }, c, () => f3.i32(258), () => f3.get(lastDist), true);
-                        f3.get(dc); f3.i32(257 * 8); f3.loadF64(LEN_COST_PTR); f3.op(OP.f64_add); f3.set(c);
-                        relaxEdge(() => { f3.get(rel); f3.i32(257); f3.op(OP.i32_add); }, c, () => f3.i32(257), () => f3.get(lastDist), true);
-                        f3.get(dc); f3.i32(3 * 8); f3.loadF64(LEN_COST_PTR); f3.op(OP.f64_add); f3.set(c);
-                        relaxEdge(() => { f3.get(rel); f3.i32(3); f3.op(OP.i32_add); }, c, () => f3.i32(3), () => f3.get(lastDist), true);
-                        f3.br(7);
-                      });
+                      f3.get(c); f3.set(bestC);
+                      f3.get(prevL); f3.set(bestL);
+                      f3.get(d); f3.set(bestD);
                     });
+                    f3.br(0);
                   });
                 });
+
+                f3.get(prevL); f3.get(lMax); f3.op(OP.i32_lt_s);
+                f3.if_(() => {
+                  f3.get(useRmq); f3.i32(0); f3.op(OP.i32_ne);
+                  f3.if_(
+                    () => {
+                      // Exact lengths 11..257 via O(1) Ring-RMQ
+                      f3.block(() => {
+                        f3.loop(() => {
+                          f3.get(symIdx); f3.i32(20); f3.op(OP.i32_ge_s); f3.brIf(1);
+                          f3.get(prevL); f3.get(lMax); f3.op(OP.i32_ge_s); f3.brIf(1);
+                          f3.get(symIdx); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(SYM_START_PTR); f3.set(sLo);
+                          f3.get(symIdx); f3.i32(1); f3.op(OP.i32_add); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(SYM_START_PTR); f3.i32(1); f3.op(OP.i32_sub); f3.set(sHi);
+
+                          f3.get(sHi); f3.get(prevL); f3.op(OP.i32_le_s);
+                          f3.if_(() => {
+                            f3.get(symIdx); f3.i32(1); f3.op(OP.i32_add); f3.set(symIdx);
+                            f3.br(1);
+                          });
+
+                          f3.get(prevL); f3.i32(1); f3.op(OP.i32_add); f3.tee(a);
+                          f3.get(sLo); f3.op(OP.i32_lt_s);
+                          f3.if_(() => { f3.get(sLo); f3.set(a); });
+                          f3.get(lMax); f3.get(sHi); f3.op(OP.i32_lt_s);
+                          f3.if_(() => { f3.get(lMax); f3.set(b); }, () => { f3.get(sHi); f3.set(b); });
+
+                          f3.get(b); f3.get(a); f3.op(OP.i32_sub); f3.i32(1); f3.op(OP.i32_add); f3.tee(winLen);
+                          f3.i32(1); f3.op(OP.i32_eq);
+                          f3.if_(
+                            () => {
+                              f3.get(rel); f3.get(a); f3.op(OP.i32_add); f3.tee(idxA);
+                              f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR); f3.set(cA);
+                            },
+                            () => {
+                              f3.get(a); f3.get(sLo); f3.op(OP.i32_eq);
+                              f3.get(b); f3.get(sHi); f3.op(OP.i32_eq);
+                              f3.op(OP.i32_and);
+                              f3.get(symIdx); f3.i32(19); f3.op(OP.i32_lt_s);
+                              f3.op(OP.i32_and);
+                              f3.if_(
+                                () => {
+                                  // Full symbol: single branchless i64 load
+                                  f3.get(symIdx); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(SYM_ROW_PTR);
+                                  f3.get(rel); f3.get(sLo); f3.op(OP.i32_add); f3.i32(511); f3.op(OP.i32_and); f3.i32(3); f3.op(OP.i32_shl);
+                                  f3.op(OP.i32_add); f3.load64(RMQ_PAIR_PTR); f3.set(pA);
+                                },
+                                () => {
+                                  f3.get(winLen); f3.load8u(LOG2_PTR); f3.set(lvl);
+                                  f3.i32(1); f3.get(lvl); f3.op(OP.i32_shl); f3.set(k);
+                                  f3.get(lvl); f3.i32(1); f3.op(OP.i32_sub); f3.i32(12); f3.op(OP.i32_shl); f3.set(rowBase);
+                                  f3.get(rel); f3.get(a); f3.op(OP.i32_add); f3.i32(511); f3.op(OP.i32_and); f3.i32(3); f3.op(OP.i32_shl); f3.set(idxA);
+                                  f3.get(rel); f3.get(b); f3.op(OP.i32_add); f3.get(k); f3.op(OP.i32_sub); f3.i32(1); f3.op(OP.i32_add);
+                                  f3.i32(511); f3.op(OP.i32_and); f3.i32(3); f3.op(OP.i32_shl); f3.set(idxB);
+
+                                  f3.get(rowBase); f3.get(idxA); f3.op(OP.i32_add); f3.load64(RMQ_PAIR_PTR); f3.set(pA);
+                                  f3.get(rowBase); f3.get(idxB); f3.op(OP.i32_add); f3.load64(RMQ_PAIR_PTR); f3.set(pB);
+                                  f3.get(pA); f3.get(pB); f3.get(pA); f3.get(pB); f3.op(OP.i64_le_u); f3.op(OP.select); f3.set(pA);
+                                },
+                              );
+                              f3.get(pA); f3.i64(32); f3.op(OP.i64_shr_u); f3.op(OP.i32_wrap_i64); f3.set(cA);
+                              f3.get(pA); f3.op(OP.i32_wrap_i64); f3.set(idxA);
+                            },
+                          );
+
+                          f3.get(dc);
+                          f3.get(sLo); f3.i32(2); f3.op(OP.i32_shl); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add);
+                          f3.get(cA); f3.op(OP.i32_add); f3.set(c);
+                          f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                          f3.if_(() => {
+                            f3.get(c); f3.set(bestC);
+                            f3.get(idxA); f3.get(rel); f3.op(OP.i32_sub); f3.set(bestL);
+                            f3.get(d); f3.set(bestD);
+                          });
+
+                          f3.get(lMax); f3.get(sHi); f3.op(OP.i32_le_s); f3.brIf(1);
+                          f3.get(symIdx); f3.i32(1); f3.op(OP.i32_add); f3.set(symIdx);
+                          f3.br(0);
+                        });
+                      });
+                    },
+                    () => {
+                      // Fast early-iter path: BUCKET_LENS + lMax-1 (with zero RMQ updates)
+                      f3.i32(0); f3.set(bi);
+                      f3.block(() => {
+                        f3.loop(() => {
+                          f3.get(bi); f3.get(numBuckets); f3.op(OP.i32_ge_s); f3.brIf(1);
+                          f3.get(bi); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(BUCKET_LENS_PTR); f3.set(l);
+                          f3.get(l); f3.get(lMax); f3.op(OP.i32_ge_s); f3.brIf(1);
+                          f3.get(l); f3.get(prevL); f3.op(OP.i32_gt_s);
+                          f3.if_(() => {
+                            f3.get(dc); f3.get(l); f3.i32(2); f3.op(OP.i32_shl); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add);
+                            f3.get(rel); f3.get(l); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                            f3.op(OP.i32_add); f3.set(c);
+                            f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                            f3.if_(() => { f3.get(c); f3.set(bestC); f3.get(l); f3.set(bestL); f3.get(d); f3.set(bestD); });
+                          });
+                          f3.get(bi); f3.i32(1); f3.op(OP.i32_add); f3.set(bi);
+                          f3.br(0);
+                        });
+                      });
+                      f3.get(lMax); f3.i32(1); f3.op(OP.i32_sub); f3.set(l);
+                      f3.get(l); f3.get(prevL); f3.op(OP.i32_gt_s);
+                      f3.if_(() => {
+                        f3.get(dc); f3.get(l); f3.i32(2); f3.op(OP.i32_shl); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add);
+                        f3.get(rel); f3.get(l); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                        f3.op(OP.i32_add); f3.set(c);
+                        f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                        f3.if_(() => { f3.get(c); f3.set(bestC); f3.get(l); f3.set(bestL); f3.get(d); f3.set(bestD); });
+                      });
+                    },
+                  );
+
+                  // Length lMax (or 258) check
+                  f3.get(dc);
+                  f3.get(lMax); f3.i32(2); f3.op(OP.i32_shl); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add);
+                  f3.get(rel); f3.get(lMax); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                  f3.op(OP.i32_add); f3.set(c);
+                  f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                  f3.if_(() => {
+                    f3.get(c); f3.set(bestC);
+                    f3.get(lMax); f3.set(bestL);
+                    f3.get(d); f3.set(bestD);
+                  });
+
+                  f3.get(lMax); f3.set(prevL);
+                });
+
+                f3.get(m); f3.i32(1); f3.op(OP.i32_add); f3.set(m);
+                f3.br(0);
               });
             });
           });
 
-          // General matches loop
-          f3.i32(2); f3.set(prevL);
-          f3.get(ms); f3.set(m);
-          f3.block(() => {
-            f3.loop(() => {
-              f3.get(m); f3.get(me); f3.op(OP.i32_ge_s); f3.brIf(1);
-              f3.get(m); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MLEN_PTR); f3.set(lMax);
-              f3.get(m); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MDIST_PTR); f3.set(d);
-              f3.get(base); distCostExpr(() => f3.get(d)); f3.op(OP.f64_add); f3.set(dc);
-
-              f3.get(lMax); f3.get(effFullSublen); f3.op(OP.i32_le_s);
-              f3.if_(
-                () => {
-                  f3.get(prevL); f3.i32(1); f3.op(OP.i32_add); f3.set(l);
-                  f3.block(() => {
-                    f3.loop(() => {
-                      f3.get(l); f3.get(lMax); f3.op(OP.i32_gt_s); f3.brIf(1);
-                      f3.get(dc); f3.get(l); f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(LEN_COST_PTR); f3.op(OP.f64_add); f3.set(c);
-                      relaxEdge(() => { f3.get(rel); f3.get(l); f3.op(OP.i32_add); }, c, () => f3.get(l), () => f3.get(d), true);
-                      f3.get(l); f3.i32(1); f3.op(OP.i32_add); f3.set(l);
-                      f3.br(0);
-                    });
-                  });
-                },
-                () => {
-                  f3.get(lMax); f3.i32(7); f3.op(OP.i32_lt_s);
-                  f3.if_(() => { f3.get(lMax); f3.set(denseEnd); }, () => { f3.i32(7); f3.set(denseEnd); });
-                  f3.get(prevL); f3.i32(1); f3.op(OP.i32_add); f3.set(l);
-                  f3.block(() => {
-                    f3.loop(() => {
-                      f3.get(l); f3.get(denseEnd); f3.op(OP.i32_gt_s); f3.brIf(1);
-                      f3.get(dc); f3.get(l); f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(LEN_COST_PTR); f3.op(OP.f64_add); f3.set(c);
-                      relaxEdge(() => { f3.get(rel); f3.get(l); f3.op(OP.i32_add); }, c, () => f3.get(l), () => f3.get(d), true);
-                      f3.get(l); f3.i32(1); f3.op(OP.i32_add); f3.set(l);
-                      f3.br(0);
-                    });
-                  });
-
-                  // Buckets: threshold = max(prevL, denseEnd)
-                  f3.get(prevL); f3.get(denseEnd); f3.op(OP.i32_gt_s);
-                  f3.if_(() => { f3.get(prevL); f3.set(lastLen); }, () => { f3.get(denseEnd); f3.set(lastLen); });
-                  f3.i32(0); f3.set(bi);
-                  f3.block(() => {
-                    f3.loop(() => {
-                      f3.get(bi); f3.get(numBuckets); f3.op(OP.i32_ge_s); f3.brIf(1);
-                      f3.get(bi); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(BUCKET_LENS_PTR); f3.set(l);
-                      f3.get(l); f3.get(lMax); f3.op(OP.i32_ge_s); f3.brIf(1);
-                      f3.get(l); f3.get(lastLen); f3.op(OP.i32_gt_s);
-                      f3.if_(() => {
-                        f3.get(dc); f3.get(l); f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(LEN_COST_PTR); f3.op(OP.f64_add); f3.set(c);
-                        relaxEdge(() => { f3.get(rel); f3.get(l); f3.op(OP.i32_add); }, c, () => f3.get(l), () => f3.get(d), true);
-                      });
-                      f3.get(bi); f3.i32(1); f3.op(OP.i32_add); f3.set(bi);
-                      f3.br(0);
-                    });
-                  });
-
-                  // l = max(prevL + 1, lMax - 1) .. lMax
-                  f3.get(prevL); f3.i32(1); f3.op(OP.i32_add); f3.set(l);
-                  f3.get(lMax); f3.i32(1); f3.op(OP.i32_sub); f3.tee(lastDist);
-                  f3.get(l); f3.op(OP.i32_gt_s);
-                  f3.if_(() => { f3.get(lastDist); f3.set(l); });
-                  f3.block(() => {
-                    f3.loop(() => {
-                      f3.get(l); f3.get(lMax); f3.op(OP.i32_gt_s); f3.brIf(1);
-                      f3.get(dc); f3.get(l); f3.i32(3); f3.op(OP.i32_shl); f3.loadF64(LEN_COST_PTR); f3.op(OP.f64_add); f3.set(c);
-                      relaxEdge(() => { f3.get(rel); f3.get(l); f3.op(OP.i32_add); }, c, () => f3.get(l), () => f3.get(d), true);
-                      f3.get(l); f3.i32(1); f3.op(OP.i32_add); f3.set(l);
-                      f3.br(0);
-                    });
-                  });
-                },
-              );
-
-              f3.get(lMax); f3.set(prevL);
-              f3.get(m); f3.i32(1); f3.op(OP.i32_add); f3.set(m);
-              f3.br(0);
-            });
-          });
+          // Store finalized dpCost[rel], backLen[rel], backDist[rel], and update RMQ if enabled
+          f3.get(rel); f3.i32(2); f3.op(OP.i32_shl); f3.get(bestC); f3.store32(DP_COST_PTR);
+          f3.get(rel); f3.i32(1); f3.op(OP.i32_shl); f3.get(bestL); f3.store16(BACK_LEN_PTR);
+          f3.get(rel); f3.i32(1); f3.op(OP.i32_shl); f3.get(bestD); f3.store16(BACK_DIST_PTR);
+          f3.get(useRmq); f3.i32(0); f3.op(OP.i32_ne);
+          f3.if_(() => { updateRmq(rel); });
         });
 
-        f3.get(rel); f3.i32(1); f3.op(OP.i32_add); f3.set(rel);
+        f3.get(rel); f3.i32(1); f3.op(OP.i32_sub); f3.set(rel);
         f3.br(0);
       });
     });
@@ -1411,7 +1645,7 @@ function buildWasmModule(): WebAssembly.Module {
     encodeBody(f0, [[1, VAL_I32]]),
     encodeBody(f1, [[31, VAL_I32]]),
     encodeBody(f2, [[4, VAL_I32]]),
-    encodeBody(f3, [[20, VAL_I32], [8, VAL_F64]]),
+    encodeBody(f3, [[37, VAL_I32], [2, VAL_I64]]),
   ];
   const codePayload: number[] = [];
   pushUleb(codePayload, bodies.length);
@@ -1434,7 +1668,7 @@ export class WasmDeflateEngine {
   private u8: Uint8Array;
   private u16: Uint16Array;
   private i32: Int32Array;
-  private f64: Float64Array;
+  private u32: Uint32Array;
   private readonly fnResetHead: () => void;
   private readonly fnFindMatches: (
     rawPtr: number,
@@ -1453,9 +1687,9 @@ export class WasmDeflateEngine {
     rawPtr: number,
     bStart: number,
     B: number,
-    effFullSublen: number,
+    minLitCostU32: number,
+    useRmq: number,
     numBuckets: number,
-    minLitCost: number,
   ) => void;
 
   private rawPtr = RAW_BASE_PTR;
@@ -1469,7 +1703,7 @@ export class WasmDeflateEngine {
     distToEbits: Uint8Array,
     bucketLens: Uint16Array,
   ) {
-    const initPages = Math.ceil(RAW_BASE_PTR / 65536) + 4;
+    const initPages = Math.max(400, Math.ceil(RAW_BASE_PTR / 65536) + 4);
     this.mem = new WebAssembly.Memory({ initial: initPages });
     const mod = buildWasmModule();
     const inst = new WebAssembly.Instance(mod, { env: { mem: this.mem } });
@@ -1487,13 +1721,26 @@ export class WasmDeflateEngine {
     this.u8 = new Uint8Array(this.mem.buffer);
     this.u16 = new Uint16Array(this.mem.buffer);
     this.i32 = new Int32Array(this.mem.buffer);
-    this.f64 = new Float64Array(this.mem.buffer);
+    this.u32 = new Uint32Array(this.mem.buffer);
 
     this.u16.set(lenToSym, LEN_TO_SYM_PTR >>> 1);
     this.u8.set(lenToEbits, LEN_TO_EBITS_PTR);
     this.u8.set(distToSym, DIST_TO_SYM_PTR);
     this.u8.set(distToEbits, DIST_TO_EBITS_PTR);
     this.u16.set(bucketLens, BUCKET_LENS_PTR >>> 1);
+
+    const symStarts = Uint16Array.from([
+      11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+    ]);
+    this.u16.set(symStarts, SYM_START_PTR >>> 1);
+    const symRows = new Uint16Array(20);
+    for (let si = 0; si < 20; si++) {
+      symRows[si] = (si >> 2) << 12;
+    }
+    this.u16.set(symRows, SYM_ROW_PTR >>> 1);
+    for (let l = 1; l <= 32; l++) {
+      this.u8[LOG2_PTR + l] = 31 - Math.clz32(l);
+    }
   }
 
   private ensureBytes(needBytes: number): void {
@@ -1504,7 +1751,7 @@ export class WasmDeflateEngine {
     this.u8 = new Uint8Array(this.mem.buffer);
     this.u16 = new Uint16Array(this.mem.buffer);
     this.i32 = new Int32Array(this.mem.buffer);
-    this.f64 = new Float64Array(this.mem.buffer);
+    this.u32 = new Uint32Array(this.mem.buffer);
   }
 
   loadStream(raw: Uint8Array, rle1: Uint16Array, rleBpp: Uint16Array | null, probeDists: number[]): void {
@@ -1565,17 +1812,17 @@ export class WasmDeflateEngine {
   optimizeDP(
     bStart: number,
     B: number,
-    litCost: Float64Array,
-    distCost: Float64Array,
-    lenCostArr: Float64Array,
-    effFullSublen: number,
+    litCostU32: Uint32Array,
+    distCostU32: Uint32Array,
+    lenCostU32: Uint32Array,
+    minLitCostU32: number,
+    useRmq: number,
     numBuckets: number,
-    minLitCost: number,
   ): { backLen: Uint16Array; backDist: Uint16Array; backJump: Int32Array } {
-    this.f64.set(litCost, LIT_COST_PTR >>> 3);
-    this.f64.set(distCost, DIST_COST_PTR >>> 3);
-    this.f64.set(lenCostArr, LEN_COST_PTR >>> 3);
-    this.fnOptimizeDP(this.rawPtr, bStart, B, effFullSublen, numBuckets, minLitCost);
+    this.u32.set(litCostU32, LIT_COST_PTR >>> 2);
+    this.u32.set(distCostU32, DIST_COST_PTR >>> 2);
+    this.u32.set(lenCostU32, LEN_COST_PTR >>> 2);
+    this.fnOptimizeDP(this.rawPtr, bStart, B, minLitCostU32, useRmq, numBuckets);
     return {
       backLen: this.u16.subarray(BACK_LEN_PTR >>> 1, (BACK_LEN_PTR >>> 1) + B + 1),
       backDist: this.u16.subarray(BACK_DIST_PTR >>> 1, (BACK_DIST_PTR >>> 1) + B + 1),
