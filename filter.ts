@@ -523,8 +523,7 @@ export interface ScreenedCandidate {
   bestTotalBytes: number;
 }
 
-const SCREEN_ZLIB_CT3 = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
-const SCREEN_ZLIB_CH = { level: 5, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+const SCREEN_ZLIB_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 
 function filterBrute(
   samples: Uint8Array,
@@ -609,7 +608,7 @@ export function screenCandidates(
       if (seenHash.has(sig)) continue;
       seenHash.add(sig);
 
-      const z = deflateSync(raw, form.colourType === 3 ? SCREEN_ZLIB_CT3 : SCREEN_ZLIB_CH);
+      const z = deflateSync(raw, SCREEN_ZLIB_OPTS);
       const zb = new Uint8Array(z.buffer, z.byteOffset, z.length);
       pool.push({
         form,
