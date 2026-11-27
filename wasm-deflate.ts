@@ -218,7 +218,7 @@ class CodeEmit {
   }
 }
 
-export const CHUNK_CAP = 524288;
+export const CHUNK_CAP = 2097152;
 export const BT_HEAD_SIZE = 1 << 20;
 export const HC3_HEAD_SIZE = 1 << 16;
 const MAX_MATCHES = CHUNK_CAP * 4;
