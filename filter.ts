@@ -392,7 +392,8 @@ function solveFilterViterbi(emit: Float64Array, height: number, switchPenalty: n
 const STRIP_ZLIB_OPTS = { level: 3, memLevel: 8 };
 
 /**
- * Beam-search contextual strip-level zlib filter selector with boundary snapping.
+ * Beam-search contextual strip-level zlib filter selector with optional bidirectional
+ * coordinate refinement and exact 1-row boundary snapping.
  */
 function viterbiStrip(
   mats: Uint8Array[],
@@ -403,6 +404,8 @@ function viterbiStrip(
   refineBoundaries: boolean,
   level = 5,
   beam = 2,
+  maxSnap = 8,
+  bidirRefine = false,
 ): Uint8Array {
   const numS = Math.ceil(height / stripRows);
   const zOpts = level >= 5 ? { level: 5, memLevel: 8 } : level === 4 ? { level: 4, memLevel: 8 } : STRIP_ZLIB_OPTS;
@@ -446,21 +449,57 @@ function viterbiStrip(
   }
 
   const best = states[0];
-  if (!refineBoundaries) return best.raw;
+  const filters = best.filters.slice();
+  const raw = best.raw;
+
+  if (bidirRefine && stripRows >= 2) {
+    const padRows = Math.min(stripRows, 12);
+    for (let s = 0; s < numS; s++) {
+      const y0 = s * stripRows;
+      const y1 = Math.min(height, y0 + stripRows);
+      const w0 = Math.max(0, y0 - padRows);
+      const w1 = Math.min(height, y1 + padRows);
+      const offW0 = w0 * rowLen;
+      const off0 = y0 * rowLen;
+      const off1 = y1 * rowLen;
+      const offW1 = w1 * rowLen;
+      const before = raw.subarray(Math.max(0, offW0 - 32768), offW0);
+      const tb = new Uint8Array(offW1 - offW0);
+      tb.set(raw.subarray(offW0, off0), 0);
+      tb.set(raw.subarray(off1, offW1), off1 - offW0);
+      let bf = filters[s];
+      let bl = Infinity;
+      for (let t = 0; t < 5; t++) {
+        tb.set(mats[t].subarray(off0, off1), off0 - offW0);
+        const pen =
+          (s > 0 && t !== filters[s - 1] ? switchPen * 0.5 : 0) +
+          (s + 1 < numS && t !== filters[s + 1] ? switchPen * 0.5 : 0);
+        const l = deflateSync(tb, before.length === 0 ? zOpts : { ...zOpts, dictionary: before }).length + pen;
+        if (l < bl) {
+          bl = l;
+          bf = t;
+        }
+      }
+      if (bf !== filters[s]) {
+        filters[s] = bf;
+        raw.set(mats[bf].subarray(off0, off1), off0);
+      }
+    }
+  }
+
+  if (!refineBoundaries || stripRows < 2) return raw;
 
   const rowChoices = new Uint8Array(height);
   for (let s = 0; s < numS; s++) {
     const y0 = s * stripRows;
     const y1 = Math.min(height, y0 + stripRows);
-    rowChoices.fill(best.filters[s], y0, y1);
+    rowChoices.fill(filters[s], y0, y1);
   }
 
-  const raw = best.raw;
-  const maxSnap = Math.min(4, stripRows >>> 1);
-  const snapStep = 2;
+  const effSnap = Math.min(maxSnap, stripRows >>> 1);
   for (let s = 1; s < numS; s++) {
-    const fL = best.filters[s - 1];
-    const fR = best.filters[s];
+    const fL = filters[s - 1];
+    const fR = filters[s];
     if (fL === fR) continue;
     const boundary = s * stripRows;
     const winStart = Math.max(0, boundary - stripRows);
@@ -471,7 +510,7 @@ function viterbiStrip(
     let bestCut = boundary;
     let bestLen = Infinity;
     const trialBuf = new Uint8Array((winEnd - winStart) * rowLen);
-    for (let cut = boundary - maxSnap; cut <= boundary + maxSnap; cut += snapStep) {
+    for (let cut = boundary - effSnap; cut <= boundary + effSnap; cut++) {
       if (cut <= winStart || cut >= winEnd) continue;
       const cutOff = (cut - winStart) * rowLen;
       trialBuf.set(mats[fL].subarray(offStart, offStart + cutOff), 0);
@@ -534,7 +573,8 @@ function generateVariants(
     if (mode === 'ct3-secondary') return out;
 
     out.push({ name: 'ent24', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitEnt, height, 24), height, rowLen), isStrip: false });
-    out.push({ name: 'vs12p16', raw: viterbiStrip(mats, height, rowLen, 12, 16, true, 4, 1), isStrip: true });
+    out.push({ name: 'vs12p16', raw: viterbiStrip(mats, height, rowLen, 12, 16, true, 4, 1, 4, false), isStrip: true });
+    out.push({ name: 'vs18p24B', raw: viterbiStrip(mats, height, rowLen, 18, 24, true, 4, 2, 8, true), isStrip: true });
     return out;
   }
 
@@ -558,13 +598,15 @@ function generateVariants(
 
   // Multi-scale contextual filter selection tuned per image size
   if (rawPixels <= 1200000) {
-    out.push({ name: 'r1p4', raw: viterbiStrip(mats, height, rowLen, 1, 4, false, 3, 1), isStrip: true });
-    out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 3, 1), isStrip: true });
+    out.push({ name: 'r1p2', raw: viterbiStrip(mats, height, rowLen, 1, 2, false, 4, 1, 0, false), isStrip: true });
+    out.push({ name: 'vs36p72', raw: viterbiStrip(mats, height, rowLen, 36, 72, true, 4, 2, 8, false), isStrip: true });
+    out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 3, 1, 4, false), isStrip: true });
   } else if (rawPixels <= 3000000) {
-    out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 5, 2), isStrip: true });
+    out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 5, 2, 8, false), isStrip: true });
+    out.push({ name: 'vs18p36', raw: viterbiStrip(mats, height, rowLen, 18, 36, true, 5, 2, 8, false), isStrip: true });
   } else {
-    out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 5, 2), isStrip: true });
-    out.push({ name: 'vs24p32', raw: viterbiStrip(mats, height, rowLen, 24, 32, true, 5, 2), isStrip: true });
+    out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 5, 2, 8, false), isStrip: true });
+    out.push({ name: 'vs24p32', raw: viterbiStrip(mats, height, rowLen, 24, 32, true, 5, 2, 4, false), isStrip: true });
   }
 
   return out;
@@ -628,7 +670,12 @@ export function screenCandidates(
       }
       variants =
         form.label === 'ct3-lum'
-          ? [{ name: '0', raw: mats[0], isStrip: false }, { name: '2', raw: mats[2], isStrip: false }]
+          ? [
+              { name: '0', raw: mats[0], isStrip: false },
+              { name: '1', raw: mats[1], isStrip: false },
+              { name: '2', raw: mats[2], isStrip: false },
+              { name: '4', raw: mats[4], isStrip: false },
+            ]
           : generateVariants(mats, width, height, form.bpp, mode);
     }
     const seenHash = new Set<number>();
@@ -701,10 +748,10 @@ export function screenCandidates(
   }
 
   pool.sort((a, b) => a.bestTotalBytes - b.bestTotalBytes);
-  // Count-ordered palette indices cluster small codes near 0, giving Zopfli +50..120B over scan/tsp ties
+  // Count-ordered palette indices cluster small codes near 0; promote only when very close (<= 0.3%)
   if (pool.length > 1 && pool[0].form.colourType === 3 && pool[0].form.label !== 'ct3-count') {
     const cntIdx = pool.findIndex((c) => c.form.label === 'ct3-count');
-    if (cntIdx > 0 && pool[cntIdx].bestTotalBytes <= Math.floor(pool[0].bestTotalBytes * 1.012)) {
+    if (cntIdx > 0 && pool[cntIdx].bestTotalBytes <= Math.floor(pool[0].bestTotalBytes * 1.003)) {
       const [cntCand] = pool.splice(cntIdx, 1);
       pool.unshift(cntCand);
     }

@@ -20,19 +20,16 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
   const densePhoto = rawLen0 > 2000000 && bestTotal > 240000;
 
   // Deterministic finalist selection:
-  // Trust SCREEN_OPTS (level 6) winner; on <=1M ct0 when uniform filter 0 is within 0.5% of strip/row winner, prefer 0 (faster + cleaner global LZ77).
+  // Trust SCREEN_OPTS (level 6) winner; on <=1M ct0, also evaluate vs36p72 if within 1.2% (captures single-window grey screenshots).
   const finalists: ScreenedCandidate[] = [candidates[0]];
   if (
     rawLen0 <= 1000000 &&
     candidates[0].form.colourType === 0 &&
-    candidates[0].isStrip
+    candidates[0].filterName !== 'vs36p72'
   ) {
-    const f0 = candidates.find((c) => c.form === candidates[0].form && c.filterName === '0');
-    if (f0 !== undefined && f0.bestTotalBytes <= Math.floor(bestTotal * 1.005)) {
-      finalists[0] = f0;
-      bestCand = f0;
-      bestZlib = f0.bestZlib;
-      bestTotal = f0.bestTotalBytes;
+    const s36 = candidates.find((c) => c.form === candidates[0].form && c.filterName === 'vs36p72');
+    if (s36 !== undefined && s36.bestTotalBytes <= Math.floor(bestTotal * 1.012)) {
+      finalists.push(s36);
     }
   }
 
@@ -48,11 +45,12 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     let dualSeed = false;
     if (rawLen <= 1000000) {
       const denseSmall = !isCt3 && cand.bestTotalBytes > 60000;
-      iterations = isCt3 ? (cand.bestTotalBytes < 16000 ? 18 : 16) : 16;
-      btDepth = isCt3 ? (cand.bestTotalBytes < 16000 ? 512 : 256) : 256;
+      const isS36 = cand.filterName === 'vs36p72';
+      iterations = isCt3 ? (cand.bestTotalBytes < 16000 ? 18 : 16) : (denseSmall ? 16 : (isS36 ? 18 : 14));
+      btDepth = isCt3 ? (cand.bestTotalBytes < 16000 ? 512 : 256) : (denseSmall ? 256 : (isS36 ? 384 : 256));
       maxBlocks = isCt3 ? 8 : (denseSmall ? 20 : 16);
       fullSublenLimit = 258;
-      dualSeed = false;
+      dualSeed = isS36;
     } else if (rawLen <= 2000000) {
       iterations = 14;
       btDepth = 128;
@@ -60,14 +58,14 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
       fullSublenLimit = 128;
     } else if (isDense) {
       iterations = 4;
-      btDepth = 24;
-      maxBlocks = 12;
-      fullSublenLimit = 12;
+      btDepth = 20;
+      maxBlocks = 10;
+      fullSublenLimit = 10;
     } else if (cand.form.bpp <= 3) {
       const semiDense = cand.bestTotalBytes > 120000;
-      iterations = semiDense ? 20 : 16;
+      iterations = semiDense ? 20 : 18;
       btDepth = semiDense ? 384 : 256;
-      maxBlocks = semiDense ? 20 : 16;
+      maxBlocks = 20;
       fullSublenLimit = 258;
     } else {
       const midAlpha = cand.bestTotalBytes > 80000;
