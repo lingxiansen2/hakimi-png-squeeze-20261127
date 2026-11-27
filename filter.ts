@@ -225,6 +225,92 @@ function buildCooccurrenceOrder(
   return chained.map((i) => colours[i]);
 }
 
+function buildResidualUpOrder(
+  rgba: Uint8Array,
+  width: number,
+  height: number,
+  colours: PaletteColour[],
+): PaletteColour[] {
+  const byCount = colours.slice().sort((x, y) => {
+    const ta = x.a === 255 ? 1 : 0;
+    const tb = y.a === 255 ? 1 : 0;
+    if (ta !== tb) return ta - tb;
+    if (ta === 0 && x.a !== y.a) return x.a - y.a;
+    return y.count - x.count || x.word - y.word;
+  });
+  const k = byCount.length;
+  if (k <= 3) return byCount;
+
+  const baseMap = new Map<number, number>();
+  for (let i = 0; i < k; i++) baseMap.set(byCount[i].word, i);
+  const n = width * height;
+  const idx = new Uint8Array(n);
+  for (let i = 0, d = 0; i < n; i++, d += 4) {
+    const w = (rgba[d] | (rgba[d + 1] << 8) | (rgba[d + 2] << 16) | (rgba[d + 3] << 24)) >>> 0;
+    idx[i] = baseMap.get(w)!;
+  }
+
+  const adjV = new Int32Array(k * k);
+  for (let y = 1; y < height; y++) {
+    const r = y * width;
+    for (let x = 0; x < width; x++) {
+      const c = idx[r + x];
+      const u = idx[r - width + x];
+      if (u !== c) {
+        adjV[c * k + u]++;
+        adjV[u * k + c]++;
+      }
+    }
+  }
+
+  const costLut = new Float64Array(256);
+  for (let d = 1; d < 256; d++) costLut[d] = Math.log2(1 + Math.min(d, 256 - d));
+
+  const firstOpaq = byCount.findIndex((c) => c.a === 255);
+  const opaqStart = Math.max(0, firstOpaq) + 1;
+  const pos = new Int32Array(k);
+  const ord = new Int32Array(k);
+  for (let i = 0; i < k; i++) {
+    pos[i] = i;
+    ord[i] = i;
+  }
+  const nbrs: number[][] = Array.from({ length: k }, () => []);
+  for (let u = 0; u < k; u++) {
+    for (let v = 0; v < k; v++) {
+      if (u !== v && adjV[u * k + v] > 0) nbrs[u].push(v, adjV[u * k + v]);
+    }
+  }
+  for (let pass = 0; pass < 8; pass++) {
+    let chg = false;
+    for (let a = opaqStart; a < k; a++) {
+      for (let b = a + 1; b < k; b++) {
+        const ua = ord[a];
+        const ub = ord[b];
+        let delta = 0;
+        const na = nbrs[ua];
+        for (let t = 0; t < na.length; t += 2) {
+          const v = na[t];
+          if (v !== ub) delta += na[t + 1] * (costLut[Math.abs(b - pos[v])] - costLut[Math.abs(a - pos[v])]);
+        }
+        const nb = nbrs[ub];
+        for (let t = 0; t < nb.length; t += 2) {
+          const v = nb[t];
+          if (v !== ua) delta += nb[t + 1] * (costLut[Math.abs(a - pos[v])] - costLut[Math.abs(b - pos[v])]);
+        }
+        if (delta < -1e-6) {
+          ord[a] = ub;
+          ord[b] = ua;
+          pos[ua] = b;
+          pos[ub] = a;
+          chg = true;
+        }
+      }
+    }
+    if (!chg) break;
+  }
+  return Array.from(ord, (i) => byCount[i]);
+}
+
 function makePaletteForm(rgba: Uint8Array, entries: PaletteColour[], label: string): ImageForm {
   const index = new Map<number, number>();
   const plte = new Uint8Array(entries.length * 3);
@@ -263,18 +349,22 @@ export function buildForms(rgba: Uint8Array, width: number, height: number, info
     forms.push(makePaletteForm(rgba, byCount, 'ct3-count'));
 
     if (!(info.grey && cols.length >= 64)) {
-      const byLum = cols.slice().sort((x, y) => {
-        const ta = x.a === 255 ? 1 : 0;
-        const tb = y.a === 255 ? 1 : 0;
-        if (ta !== tb) return ta - tb;
-        if (ta === 0 && x.a !== y.a) return x.a - y.a;
-        const lx = 299 * x.r + 587 * x.g + 114 * x.b;
-        const ly = 299 * y.r + 587 * y.g + 114 * y.b;
-        return lx - ly || x.word - y.word;
-      });
-      forms.push(makePaletteForm(rgba, byLum, 'ct3-lum'));
-      const byTsp = buildCooccurrenceOrder(rgba, width, height, cols);
-      forms.push(makePaletteForm(rgba, byTsp, 'ct3-tsp'));
+      if (cols.length < 12) {
+        const byLum = cols.slice().sort((x, y) => {
+          const ta = x.a === 255 ? 1 : 0;
+          const tb = y.a === 255 ? 1 : 0;
+          if (ta !== tb) return ta - tb;
+          if (ta === 0 && x.a !== y.a) return x.a - y.a;
+          const lx = 299 * x.r + 587 * x.g + 114 * x.b;
+          const ly = 299 * y.r + 587 * y.g + 114 * y.b;
+          return lx - ly || x.word - y.word;
+        });
+        forms.push(makePaletteForm(rgba, byLum, 'ct3-lum'));
+      }
+      if (cols.length < 16) {
+        const byTsp = buildCooccurrenceOrder(rgba, width, height, cols);
+        forms.push(makePaletteForm(rgba, byTsp, 'ct3-tsp'));
+      }
     }
   }
 
@@ -406,9 +496,10 @@ function viterbiStrip(
   beam = 2,
   maxSnap = 8,
   bidirRefine = false,
+  strategy = constants.Z_DEFAULT_STRATEGY,
 ): Uint8Array {
   const numS = Math.ceil(height / stripRows);
-  const zOpts = level >= 5 ? { level: 5, memLevel: 8 } : level === 4 ? { level: 4, memLevel: 8 } : STRIP_ZLIB_OPTS;
+  const zOpts = { level, memLevel: 8, strategy };
   let states: Array<{ f: number; cost: number; filters: Uint8Array; raw: Uint8Array }> = [
     { f: -1, cost: 0, filters: new Uint8Array(numS), raw: new Uint8Array(height * rowLen) },
   ];
@@ -541,6 +632,7 @@ function generateVariants(
   height: number,
   bpp: number,
   mode: 'ct3-primary' | 'ct3-secondary' | 'channels',
+  baseEstBytes = 0,
 ): Array<{ name: string; raw: Uint8Array; isStrip: boolean }> {
   const stride = width * bpp;
   const rowLen = stride + 1;
@@ -572,7 +664,7 @@ function generateVariants(
 
     if (mode === 'ct3-secondary') return out;
 
-    out.push({ name: 'ent24', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitEnt, height, 24), height, rowLen), isStrip: false });
+    out.push({ name: 'r4p8', raw: viterbiStrip(mats, height, rowLen, 4, 8, true, 4, 2, 2, false), isStrip: true });
     out.push({ name: 'vs12p16', raw: viterbiStrip(mats, height, rowLen, 12, 16, true, 4, 1, 4, false), isStrip: true });
     out.push({ name: 'vs18p24B', raw: viterbiStrip(mats, height, rowLen, 18, 24, true, 4, 2, 8, true), isStrip: true });
     return out;
@@ -596,17 +688,29 @@ function generateVariants(
     out.push({ name: 'sum0', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitSum, height, 0), height, rowLen), isStrip: false });
   }
 
-  // Multi-scale contextual filter selection tuned per image size
+  // Multi-scale contextual filter selection tuned per image size & density
   if (rawPixels <= 1200000) {
-    out.push({ name: 'r1p2', raw: viterbiStrip(mats, height, rowLen, 1, 2, false, 4, 1, 0, false), isStrip: true });
-    out.push({ name: 'vs36p72', raw: viterbiStrip(mats, height, rowLen, 36, 72, true, 4, 2, 8, false), isStrip: true });
-    out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 3, 1, 4, false), isStrip: true });
+    const r1Beam = baseEstBytes > 60000 ? 2 : 1;
+    out.push({ name: 'r1p2', raw: viterbiStrip(mats, height, rowLen, 1, 2, false, 4, r1Beam, 0, false), isStrip: true });
+    if (baseEstBytes <= 80000) {
+      out.push({ name: 'vs36p72', raw: viterbiStrip(mats, height, rowLen, 36, 72, true, 4, 2, 8, false), isStrip: true });
+    }
   } else if (rawPixels <= 3000000) {
-    out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 5, 2, 8, false), isStrip: true });
-    out.push({ name: 'vs18p36', raw: viterbiStrip(mats, height, rowLen, 18, 36, true, 5, 2, 8, false), isStrip: true });
+    if (baseEstBytes > 300000) {
+      out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 4, 1, 4, false), isStrip: true });
+    } else if (baseEstBytes > 120000) {
+      out.push({ name: 'vs8p14', raw: viterbiStrip(mats, height, rowLen, 8, 14, true, 5, 3, 4, false), isStrip: true });
+    } else {
+      out.push({ name: 'vs18p36', raw: viterbiStrip(mats, height, rowLen, 18, 36, true, 5, 2, 8, false), isStrip: true });
+    }
   } else {
-    out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 5, 2, 8, false), isStrip: true });
-    out.push({ name: 'vs24p32', raw: viterbiStrip(mats, height, rowLen, 24, 32, true, 5, 2, 4, false), isStrip: true });
+    if (baseEstBytes > 300000) {
+      out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 4, 1, 4, false), isStrip: true });
+    } else if (baseEstBytes > 130000) {
+      out.push({ name: 'vs28p36', raw: viterbiStrip(mats, height, rowLen, 28, 36, true, 6, 3, 4, false, constants.Z_FILTERED), isStrip: true });
+    } else {
+      out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 5, 2, 8, false), isStrip: true });
+    }
   }
 
   return out;
@@ -653,6 +757,7 @@ export function screenCandidates(
     const form = forms[fi];
     const skipCt3Filters = form.colourType === 3 && info.grey && (info.colours?.length ?? 0) >= 128;
     let variants: Array<{ name: string; raw: Uint8Array; isStrip: boolean }>;
+    let cachedZ4: Buffer | null = null;
     if (skipCt3Filters) {
       const rowLen = width * form.bpp + 1;
       const m0 = new Uint8Array(height * rowLen);
@@ -668,6 +773,11 @@ export function screenCandidates(
       } else {
         mode = 'channels';
       }
+      let baseEst = 0;
+      if (mode === 'channels') {
+        cachedZ4 = deflateSync(mats[4], FAST_OPTS);
+        baseEst = cachedZ4.length;
+      }
       variants =
         form.label === 'ct3-lum'
           ? [
@@ -676,7 +786,7 @@ export function screenCandidates(
               { name: '2', raw: mats[2], isStrip: false },
               { name: '4', raw: mats[4], isStrip: false },
             ]
-          : generateVariants(mats, width, height, form.bpp, mode);
+          : generateVariants(mats, width, height, form.bpp, mode, baseEst);
     }
     const seenHash = new Set<number>();
     const formEntries: typeof prePool = [];
@@ -688,7 +798,7 @@ export function screenCandidates(
       seenHash.add(sig);
 
       const usedScreen = form.colourType === 3 || v.isStrip;
-      const z = deflateSync(v.raw, usedScreen ? SCREEN_OPTS : FAST_OPTS);
+      const z = !usedScreen && v.name === '4' && cachedZ4 !== null ? cachedZ4 : deflateSync(v.raw, usedScreen ? SCREEN_OPTS : FAST_OPTS);
       formEntries.push({
         form,
         filterName: v.name,

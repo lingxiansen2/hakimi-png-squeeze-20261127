@@ -712,6 +712,7 @@ function findBlockSplits(
   dists: Uint16Array,
   count: number,
   maxBlocks: number,
+  fine = false,
 ): number[] {
   const splits = [0, count];
   if (count < 512) return splits;
@@ -719,7 +720,7 @@ function findBlockSplits(
   const evalSplit = (l: number, r: number): { at: number; gain: number } => {
     if (r - l < 512) return { at: -1, gain: 0 };
     const full = exactSymbolRangeBits(syms, dists, l, r);
-    const numProbes = r - l > 60000 ? 7 : 9;
+    const numProbes = r - l > 60000 ? (fine ? 11 : 7) : (fine ? 13 : 9);
     let bestAt = -1;
     let bestCost = full;
     for (let k = 1; k < numProbes; k++) {
@@ -732,7 +733,7 @@ function findBlockSplits(
       }
     }
     if (bestAt < 0) return { at: -1, gain: 0 };
-    const minStep = r - l > 60000 ? 256 : 64;
+    const minStep = r - l > 60000 ? (fine ? 128 : 256) : (fine ? 32 : 64);
     let step = Math.max(minStep, Math.floor((r - l) / (numProbes * 2)));
     while (step >= minStep) {
       for (const cand of [bestAt - step, bestAt + step]) {
@@ -746,7 +747,7 @@ function findBlockSplits(
       step >>= 1;
     }
     const gain = full - bestCost;
-    return gain > 48 ? { at: bestAt, gain } : { at: -1, gain: 0 };
+    return gain > (fine ? 24 : 48) ? { at: bestAt, gain } : { at: -1, gain: 0 };
   };
 
   // Cache interval split evaluations so untouched segments are never re-probed
@@ -781,6 +782,7 @@ function optimizeChunkWithSeed(
   iterations: number,
   jitterSeed: number,
   fullSublenLimit: number,
+  exactOnly = false,
 ): {
   syms: Uint16Array;
   dists: Uint16Array;
@@ -826,7 +828,7 @@ function optimizeChunkWithSeed(
         for (let i = 0; i < 30; i++) smoothedDist[i] = 0.15 * smoothedDist[i] + 0.85 * curDistFreqs[i];
       }
 
-      const useExactHuffman = iter >= iterations - 2 && iterations >= 3;
+      const useExactHuffman = exactOnly || (iter >= iterations - 2 && iterations >= 3);
       if (useExactHuffman) {
         const modelLitLens = huffmanLengths(smoothedLit, 286, 15);
         const modelDistLens = huffmanLengths(smoothedDist, 30, 15);
@@ -873,7 +875,7 @@ function optimizeChunkWithSeed(
       lenCostArr[l] = litCost[LEN_TO_SYM[l]] + LEN_TO_EBITS[l];
     }
 
-    const effFullSublen = iter >= iterations - 2 ? fullSublenLimit : Math.min(fullSublenLimit, 10);
+    const effFullSublen = exactOnly || iter >= iterations - 2 ? fullSublenLimit : Math.min(fullSublenLimit, 10);
 
     let minLitCost = 1e9;
     for (let i = 0; i < 256; i++) {
@@ -991,6 +993,7 @@ export interface ZopfliOptions {
   bpp: number;
   dualSeed: boolean;
   fullSublenLimit: number;
+  reDpIters?: number;
 }
 
 /**
@@ -1120,7 +1123,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     }
     allBytePos[totalOptSyms] = n;
 
-    const reSplits = findBlockSplits(allSyms, allDists, totalOptSyms, Math.max(opts.maxBlocks, 24));
+    const reSplits = findBlockSplits(allSyms, allDists, totalOptSyms, Math.max(opts.maxBlocks, 32), false);
     let reTotalBits = 0;
     const candBlocks: typeof optBlocks = [];
     for (let bi = 0; bi < reSplits.length - 1; bi++) {
@@ -1155,6 +1158,50 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     }
     if (reTotalBits < origTotalBits) {
       finalBlocks = candBlocks;
+    }
+    if ((opts.reDpIters ?? 0) > 0 && finalBlocks.length > 1) {
+      const reIters = opts.reDpIters!;
+      const reOptBlocks: typeof optBlocks = [];
+      let reOptBits = 0;
+      let prevEnd = -1;
+      const reBt = Math.min(opts.btDepth, n <= 1000000 ? 512 : 160);
+      for (let bi = 0; bi < finalBlocks.length; bi++) {
+        const fb = finalBlocks[bi];
+        const bLen = fb.bEnd - fb.bStart;
+        const matchOrig =
+          bi < optBlocks.length &&
+          optBlocks[bi].bStart === fb.bStart &&
+          optBlocks[bi].bEnd === fb.bEnd;
+        if (matchOrig || bLen > CHUNK_CAP) {
+          reOptBlocks.push(fb);
+          reOptBits += fb.bits;
+        } else {
+          const needReset = prevEnd !== fb.bStart;
+          wasmEngine.findChunkMatches(n, opts.bpp, fb.bStart, fb.bEnd, reBt, probeDists.length, needReset);
+          prevEnd = fb.bEnd;
+          const reOpt = optimizeChunkWithSeed(
+            raw,
+            fb.bStart,
+            fb.bEnd,
+            fb.litFreqs,
+            fb.distFreqs,
+            reIters,
+            0,
+            opts.fullSublenLimit,
+            false,
+          );
+          if (reOpt.bits < fb.bits) {
+            reOptBlocks.push({ bStart: fb.bStart, bEnd: fb.bEnd, ...reOpt });
+            reOptBits += reOpt.bits;
+          } else {
+            reOptBlocks.push(fb);
+            reOptBits += fb.bits;
+          }
+        }
+      }
+      if (reOptBits < (reTotalBits < origTotalBits ? reTotalBits : origTotalBits)) {
+        finalBlocks = reOptBlocks;
+      }
     }
   }
 

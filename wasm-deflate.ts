@@ -197,12 +197,15 @@ class CodeEmit {
 
 export const CHUNK_CAP = 524288;
 export const BT_HEAD_SIZE = 1 << 20;
+export const HC3_HEAD_SIZE = 1 << 16;
 const MAX_MATCHES = CHUNK_CAP * 4;
 
 // Fixed memory layout (for streams up to 4.5 MB; grows raw area if larger)
 const BT_HEAD_PTR = 0; // i32[1<<20] = 4,194,304 B
 const BT_SON_PTR = BT_HEAD_PTR + BT_HEAD_SIZE * 4; // i32[65536] = 262,144 B
-const MSTART_PTR = BT_SON_PTR + 65536 * 4; // i32[CHUNK_CAP + 1]
+const HC3_HEAD_PTR = BT_SON_PTR + 65536 * 4; // i32[65536] = 262,144 B
+const HC3_PREV_PTR = HC3_HEAD_PTR + HC3_HEAD_SIZE * 4; // i32[32768] = 131,072 B
+const MSTART_PTR = HC3_PREV_PTR + 32768 * 4; // i32[CHUNK_CAP + 1]
 const MLEN_PTR = MSTART_PTR + (CHUNK_CAP + 1) * 4; // u16[MAX_MATCHES]
 const MDIST_PTR = MLEN_PTR + MAX_MATCHES * 2; // u16[MAX_MATCHES]
 const DP_COST_PTR = (MDIST_PTR + MAX_MATCHES * 2 + 7) & ~7; // f64[CHUNK_CAP + 1] (8-byte aligned)
@@ -287,6 +290,24 @@ function buildWasmModule(): WebAssembly.Module {
         f0.br(0);
       });
     });
+    f0.i32(0);
+    f0.set(i);
+    f0.block(() => {
+      f0.loop(() => {
+        f0.get(i);
+        f0.i32(HC3_HEAD_SIZE * 4);
+        f0.op(OP.i32_ge_u);
+        f0.brIf(1);
+        f0.get(i);
+        f0.i32(-1);
+        f0.store32(HC3_HEAD_PTR);
+        f0.get(i);
+        f0.i32(4);
+        f0.op(OP.i32_add);
+        f0.set(i);
+        f0.br(0);
+      });
+    });
   }
 
   // ---- Function 1: findMatches(...) ----
@@ -295,12 +316,13 @@ function buildWasmModule(): WebAssembly.Module {
   {
     const rawPtr = 0, rle1Ptr = 1, rleBppPtr = 2, n = 3, bpp = 4;
     const warmStart = 5, bStart = 6, bEnd = 7, maxDepth = 8, numProbes = 9;
-    // Locals (i32): 10..34
+    // Locals (i32): 10..40 (31 locals)
     const p = 10, B = 11, rel = 12, mCount = 13, maxLen = 14, rl = 15;
     const inLongRle1 = 16, bppLen = 17, inLongRleBpp = 18, inLongPer = 19, bestLen = 20;
     const b0 = 21, b1 = 22, b2 = 23, pd = 24, cur = 25, l = 26;
     const h = 27, minPos = 28, treeMax = 29, ptr0 = 30, ptr1 = 31;
     const len0 = 32, len1 = 33, depth = 34, effDepth = 35, emitL = 36, pi = 37;
+    const b3 = 38, hcDepth = 39, h3 = 40;
 
     const emitMatch = (lenLocal: number, distExpr: () => void) => {
       f1.get(mCount);
@@ -401,6 +423,7 @@ function buildWasmModule(): WebAssembly.Module {
               });
             });
 
+            // Warmup HC3
             rawAt(() => f1.get(p));
             f1.i32(14);
             f1.op(OP.i32_shl);
@@ -410,132 +433,175 @@ function buildWasmModule(): WebAssembly.Module {
             f1.op(OP.i32_xor);
             rawAt(() => { f1.get(p); f1.i32(2); f1.op(OP.i32_add); });
             f1.op(OP.i32_xor);
-            f1.i32(-1640531527); // 2654435761 | 0
+            f1.i32(-1640531527);
             f1.op(OP.i32_mul);
-            f1.i32(12);
+            f1.i32(16);
             f1.op(OP.i32_shr_u);
             f1.i32(2);
             f1.op(OP.i32_shl);
-            f1.set(h);
+            f1.set(h3);
 
-            f1.get(h);
-            f1.load32(BT_HEAD_PTR);
+            f1.get(h3);
+            f1.load32(HC3_HEAD_PTR);
             f1.set(cur);
-            f1.get(h);
+            f1.get(h3);
             f1.get(p);
-            f1.store32(BT_HEAD_PTR);
-
-            f1.get(p);
-            f1.i32(32767);
-            f1.op(OP.i32_sub);
-            f1.tee(minPos);
-            f1.i32(0);
-            f1.op(OP.i32_lt_s);
-            f1.if_(() => { f1.i32(0); f1.set(minPos); });
-
-            f1.get(n);
-            f1.get(p);
-            f1.op(OP.i32_sub);
-            f1.tee(treeMax);
-            f1.i32(258);
-            f1.op(OP.i32_gt_s);
-            f1.if_(() => { f1.i32(258); f1.set(treeMax); });
-
+            f1.store32(HC3_HEAD_PTR);
             f1.get(p);
             f1.i32(32767);
             f1.op(OP.i32_and);
-            f1.i32(3);
+            f1.i32(2);
             f1.op(OP.i32_shl);
-            f1.tee(ptr1);
-            f1.i32(4);
+            f1.get(cur);
+            f1.store32(HC3_PREV_PTR);
+
+            // Warmup BT4 if p + 3 < n
+            f1.get(p);
+            f1.i32(3);
             f1.op(OP.i32_add);
-            f1.set(ptr0);
-            f1.i32(0);
-            f1.set(len0);
-            f1.i32(0);
-            f1.set(len1);
-            f1.i32(0);
-            f1.set(depth);
+            f1.get(n);
+            f1.op(OP.i32_lt_s);
+            f1.if_(() => {
+              rawAt(() => f1.get(p));
+              f1.i32(18);
+              f1.op(OP.i32_shl);
+              rawAt(() => { f1.get(p); f1.i32(1); f1.op(OP.i32_add); });
+              f1.i32(12);
+              f1.op(OP.i32_shl);
+              f1.op(OP.i32_xor);
+              rawAt(() => { f1.get(p); f1.i32(2); f1.op(OP.i32_add); });
+              f1.i32(6);
+              f1.op(OP.i32_shl);
+              f1.op(OP.i32_xor);
+              rawAt(() => { f1.get(p); f1.i32(3); f1.op(OP.i32_add); });
+              f1.op(OP.i32_xor);
+              f1.i32(-1640531527); // 2654435761 | 0
+              f1.op(OP.i32_mul);
+              f1.i32(12);
+              f1.op(OP.i32_shr_u);
+              f1.i32(2);
+              f1.op(OP.i32_shl);
+              f1.set(h);
 
-            f1.block(() => {
-              f1.loop(() => {
-                f1.get(cur);
-                f1.get(minPos);
-                f1.op(OP.i32_lt_s);
-                f1.if_(() => {
-                  f1.get(ptr0); f1.i32(-1); f1.store32(BT_SON_PTR);
-                  f1.get(ptr1); f1.i32(-1); f1.store32(BT_SON_PTR);
-                  f1.br(2);
-                });
-                f1.get(depth);
-                f1.i32(8);
-                f1.op(OP.i32_ge_s);
-                f1.if_(() => {
-                  f1.get(ptr0); f1.i32(-1); f1.store32(BT_SON_PTR);
-                  f1.get(ptr1); f1.i32(-1); f1.store32(BT_SON_PTR);
-                  f1.br(2);
-                });
-                f1.get(depth); f1.i32(1); f1.op(OP.i32_add); f1.set(depth);
+              f1.get(h);
+              f1.load32(BT_HEAD_PTR);
+              f1.set(cur);
+              f1.get(h);
+              f1.get(p);
+              f1.store32(BT_HEAD_PTR);
 
-                f1.get(len0);
-                f1.get(len1);
-                f1.op(OP.i32_lt_s);
-                f1.if_(() => { f1.get(len0); f1.set(l); }, () => { f1.get(len1); f1.set(l); });
+              f1.get(p);
+              f1.i32(32767);
+              f1.op(OP.i32_sub);
+              f1.tee(minPos);
+              f1.i32(0);
+              f1.op(OP.i32_lt_s);
+              f1.if_(() => { f1.i32(0); f1.set(minPos); });
 
-                f1.block(() => {
-                  f1.loop(() => {
-                    f1.get(l); f1.get(treeMax); f1.op(OP.i32_ge_s); f1.brIf(1);
-                    rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
-                    rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
-                    f1.op(OP.i32_ne);
-                    f1.brIf(1);
-                    f1.get(l); f1.i32(1); f1.op(OP.i32_add); f1.set(l);
-                    f1.br(0);
-                  });
-                });
+              f1.get(n);
+              f1.get(p);
+              f1.op(OP.i32_sub);
+              f1.tee(treeMax);
+              f1.i32(258);
+              f1.op(OP.i32_gt_s);
+              f1.if_(() => { f1.i32(258); f1.set(treeMax); });
 
-                f1.get(l);
-                f1.get(treeMax);
-                f1.op(OP.i32_eq);
-                f1.if_(() => {
-                  f1.get(treeMax);
-                  f1.i32(258);
-                  f1.op(OP.i32_eq);
+              f1.get(p);
+              f1.i32(32767);
+              f1.op(OP.i32_and);
+              f1.i32(3);
+              f1.op(OP.i32_shl);
+              f1.tee(ptr1);
+              f1.i32(4);
+              f1.op(OP.i32_add);
+              f1.set(ptr0);
+              f1.i32(0);
+              f1.set(len0);
+              f1.i32(0);
+              f1.set(len1);
+              f1.i32(0);
+              f1.set(depth);
+
+              f1.block(() => {
+                f1.loop(() => {
+                  f1.get(cur);
+                  f1.get(minPos);
+                  f1.op(OP.i32_lt_s);
                   f1.if_(() => {
-                    f1.get(ptr1);
-                    f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl);
-                    f1.load32(BT_SON_PTR);
-                    f1.store32(BT_SON_PTR);
-                    f1.get(ptr0);
-                    f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl); f1.i32(4); f1.op(OP.i32_add);
-                    f1.load32(BT_SON_PTR);
-                    f1.store32(BT_SON_PTR);
-                  }, () => {
                     f1.get(ptr0); f1.i32(-1); f1.store32(BT_SON_PTR);
                     f1.get(ptr1); f1.i32(-1); f1.store32(BT_SON_PTR);
+                    f1.br(2);
                   });
-                  f1.br(2);
-                });
+                  f1.get(depth);
+                  f1.i32(8);
+                  f1.op(OP.i32_ge_s);
+                  f1.if_(() => {
+                    f1.get(ptr0); f1.i32(-1); f1.store32(BT_SON_PTR);
+                    f1.get(ptr1); f1.i32(-1); f1.store32(BT_SON_PTR);
+                    f1.br(2);
+                  });
+                  f1.get(depth); f1.i32(1); f1.op(OP.i32_add); f1.set(depth);
 
-                rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
-                rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
-                f1.op(OP.i32_lt_u);
-                f1.if_(() => {
-                  f1.get(ptr1); f1.get(cur); f1.store32(BT_SON_PTR);
-                  f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl); f1.i32(4); f1.op(OP.i32_add);
-                  f1.tee(ptr1);
-                  f1.load32(BT_SON_PTR);
-                  f1.set(cur);
-                  f1.get(l); f1.set(len1);
-                }, () => {
-                  f1.get(ptr0); f1.get(cur); f1.store32(BT_SON_PTR);
-                  f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl);
-                  f1.tee(ptr0);
-                  f1.load32(BT_SON_PTR);
-                  f1.set(cur);
-                  f1.get(l); f1.set(len0);
+                  f1.get(len0);
+                  f1.get(len1);
+                  f1.op(OP.i32_lt_s);
+                  f1.if_(() => { f1.get(len0); f1.set(l); }, () => { f1.get(len1); f1.set(l); });
+
+                  f1.block(() => {
+                    f1.loop(() => {
+                      f1.get(l); f1.get(treeMax); f1.op(OP.i32_ge_s); f1.brIf(1);
+                      rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
+                      rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
+                      f1.op(OP.i32_ne);
+                      f1.brIf(1);
+                      f1.get(l); f1.i32(1); f1.op(OP.i32_add); f1.set(l);
+                      f1.br(0);
+                    });
+                  });
+
+                  f1.get(l);
+                  f1.get(treeMax);
+                  f1.op(OP.i32_eq);
+                  f1.if_(() => {
+                    f1.get(treeMax);
+                    f1.i32(258);
+                    f1.op(OP.i32_eq);
+                    f1.if_(() => {
+                      f1.get(ptr1);
+                      f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl);
+                      f1.load32(BT_SON_PTR);
+                      f1.store32(BT_SON_PTR);
+                      f1.get(ptr0);
+                      f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl); f1.i32(4); f1.op(OP.i32_add);
+                      f1.load32(BT_SON_PTR);
+                      f1.store32(BT_SON_PTR);
+                    }, () => {
+                      f1.get(ptr0); f1.i32(-1); f1.store32(BT_SON_PTR);
+                      f1.get(ptr1); f1.i32(-1); f1.store32(BT_SON_PTR);
+                    });
+                    f1.br(2);
+                  });
+
+                  rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
+                  rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
+                  f1.op(OP.i32_lt_u);
+                  f1.if_(() => {
+                    f1.get(ptr1); f1.get(cur); f1.store32(BT_SON_PTR);
+                    f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl); f1.i32(4); f1.op(OP.i32_add);
+                    f1.tee(ptr1);
+                    f1.load32(BT_SON_PTR);
+                    f1.set(cur);
+                    f1.get(l); f1.set(len1);
+                  }, () => {
+                    f1.get(ptr0); f1.get(cur); f1.store32(BT_SON_PTR);
+                    f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl);
+                    f1.tee(ptr0);
+                    f1.load32(BT_SON_PTR);
+                    f1.set(cur);
+                    f1.get(l); f1.set(len0);
+                  });
+                  f1.br(0);
                 });
-                f1.br(0);
               });
             });
           });
@@ -765,7 +831,10 @@ function buildWasmModule(): WebAssembly.Module {
             });
           });
 
-          // BT3 lookup & insert
+          f1.get(p); f1.i32(32767); f1.op(OP.i32_sub); f1.tee(minPos);
+          f1.i32(0); f1.op(OP.i32_lt_s); f1.if_(() => { f1.i32(0); f1.set(minPos); });
+
+          // HC3 lookup & insert (catches closest len == 3 quickly before BT4)
           f1.get(b0); f1.i32(14); f1.op(OP.i32_shl);
           f1.get(b1); f1.i32(7); f1.op(OP.i32_shl);
           f1.op(OP.i32_xor);
@@ -773,111 +842,178 @@ function buildWasmModule(): WebAssembly.Module {
           f1.op(OP.i32_xor);
           f1.i32(-1640531527);
           f1.op(OP.i32_mul);
-          f1.i32(12);
+          f1.i32(16);
           f1.op(OP.i32_shr_u);
           f1.i32(2);
           f1.op(OP.i32_shl);
-          f1.set(h);
+          f1.set(h3);
 
-          f1.get(h); f1.load32(BT_HEAD_PTR); f1.set(cur);
-          f1.get(h); f1.get(p); f1.store32(BT_HEAD_PTR);
+          f1.get(h3); f1.load32(HC3_HEAD_PTR); f1.set(cur);
+          f1.get(h3); f1.get(p); f1.store32(HC3_HEAD_PTR);
+          f1.get(p); f1.i32(32767); f1.op(OP.i32_and); f1.i32(2); f1.op(OP.i32_shl);
+          f1.get(cur);
+          f1.store32(HC3_PREV_PTR);
 
-          f1.get(p); f1.i32(32767); f1.op(OP.i32_sub); f1.tee(minPos);
-          f1.i32(0); f1.op(OP.i32_lt_s); f1.if_(() => { f1.i32(0); f1.set(minPos); });
-
-          f1.get(n); f1.get(p); f1.op(OP.i32_sub); f1.tee(treeMax);
-          f1.i32(258); f1.op(OP.i32_gt_s); f1.if_(() => { f1.i32(258); f1.set(treeMax); });
-
-          f1.get(p); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl);
-          f1.tee(ptr1);
-          f1.i32(4); f1.op(OP.i32_add); f1.set(ptr0);
-          f1.i32(0); f1.set(len0);
-          f1.i32(0); f1.set(len1);
-          f1.i32(0); f1.set(depth);
-
-          f1.get(bestLen); f1.get(maxLen); f1.op(OP.i32_eq);
-          f1.if_(() => { f1.i32(4); f1.set(effDepth); }, () => { f1.get(maxDepth); f1.set(effDepth); });
-
-          f1.block(() => {
-            f1.loop(() => {
-              f1.get(cur); f1.get(minPos); f1.op(OP.i32_lt_s);
-              f1.if_(() => {
-                f1.get(ptr0); f1.i32(-1); f1.store32(BT_SON_PTR);
-                f1.get(ptr1); f1.i32(-1); f1.store32(BT_SON_PTR);
-                f1.br(2);
-              });
-              f1.get(depth); f1.get(effDepth); f1.op(OP.i32_ge_s);
-              f1.if_(() => {
-                f1.get(ptr0); f1.i32(-1); f1.store32(BT_SON_PTR);
-                f1.get(ptr1); f1.i32(-1); f1.store32(BT_SON_PTR);
-                f1.br(2);
-              });
-              f1.get(depth); f1.i32(1); f1.op(OP.i32_add); f1.set(depth);
-
-              f1.get(len0); f1.get(len1); f1.op(OP.i32_lt_s);
-              f1.if_(() => { f1.get(len0); f1.set(l); }, () => { f1.get(len1); f1.set(l); });
-
-              f1.block(() => {
-                f1.loop(() => {
-                  f1.get(l); f1.get(treeMax); f1.op(OP.i32_ge_s); f1.brIf(1);
-                  rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
-                  rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
-                  f1.op(OP.i32_ne); f1.brIf(1);
-                  f1.get(l); f1.i32(1); f1.op(OP.i32_add); f1.set(l);
-                  f1.br(0);
-                });
-              });
-
-              f1.get(l); f1.get(maxLen); f1.op(OP.i32_lt_s);
-              f1.if_(() => { f1.get(l); f1.set(emitL); }, () => { f1.get(maxLen); f1.set(emitL); });
-
-              f1.get(emitL); f1.i32(3); f1.op(OP.i32_ge_s);
-              f1.if_(() => {
-                f1.get(emitL); f1.get(bestLen); f1.op(OP.i32_gt_s);
+          f1.get(bestLen); f1.i32(3); f1.op(OP.i32_lt_s);
+          f1.if_(() => {
+            f1.get(maxDepth); f1.i32(32); f1.op(OP.i32_le_s);
+            f1.if_(() => { f1.i32(2); f1.set(effDepth); }, () => { f1.i32(4); f1.set(effDepth); });
+            f1.i32(0); f1.set(hcDepth);
+            f1.block(() => {
+              f1.loop(() => {
+                f1.get(cur); f1.get(minPos); f1.op(OP.i32_lt_s); f1.brIf(1);
+                f1.get(hcDepth); f1.get(effDepth); f1.op(OP.i32_ge_s); f1.brIf(1);
+                f1.get(hcDepth); f1.i32(1); f1.op(OP.i32_add); f1.set(hcDepth);
+                rawAt(() => f1.get(cur)); f1.get(b0); f1.op(OP.i32_eq);
                 f1.if_(() => {
-                  f1.get(emitL); f1.set(bestLen);
-                  emitMatch(emitL, () => { f1.get(p); f1.get(cur); f1.op(OP.i32_sub); });
+                  rawAt(() => { f1.get(cur); f1.i32(1); f1.op(OP.i32_add); }); f1.get(b1); f1.op(OP.i32_eq);
+                  f1.if_(() => {
+                    rawAt(() => { f1.get(cur); f1.i32(2); f1.op(OP.i32_add); }); f1.get(b2); f1.op(OP.i32_eq);
+                    f1.if_(() => {
+                      f1.i32(3); f1.set(l);
+                      f1.block(() => {
+                        f1.loop(() => {
+                          f1.get(l); f1.get(maxLen); f1.op(OP.i32_ge_s); f1.brIf(1);
+                          rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
+                          rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
+                          f1.op(OP.i32_ne); f1.brIf(1);
+                          f1.get(l); f1.i32(1); f1.op(OP.i32_add); f1.set(l);
+                          f1.br(0);
+                        });
+                      });
+                      f1.get(l); f1.get(bestLen); f1.op(OP.i32_gt_s);
+                      f1.if_(() => {
+                        f1.get(l); f1.set(bestLen);
+                        emitMatch(l, () => { f1.get(p); f1.get(cur); f1.op(OP.i32_sub); });
+                      });
+                      f1.br(4);
+                    });
+                  });
                 });
+                f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(2); f1.op(OP.i32_shl);
+                f1.load32(HC3_PREV_PTR);
+                f1.set(cur);
+                f1.br(0);
               });
+            });
+          });
 
-              f1.get(l); f1.get(treeMax); f1.op(OP.i32_eq);
-              f1.if_(() => {
-                f1.get(treeMax); f1.i32(258); f1.op(OP.i32_eq);
+          // BT4 lookup & insert (requires maxLen >= 4, which also guarantees p + 3 < n)
+          f1.get(maxLen); f1.i32(4); f1.op(OP.i32_ge_s);
+          f1.if_(() => {
+            rawAt(() => { f1.get(p); f1.i32(3); f1.op(OP.i32_add); }); f1.set(b3);
+            f1.get(b0); f1.i32(18); f1.op(OP.i32_shl);
+            f1.get(b1); f1.i32(12); f1.op(OP.i32_shl);
+            f1.op(OP.i32_xor);
+            f1.get(b2); f1.i32(6); f1.op(OP.i32_shl);
+            f1.op(OP.i32_xor);
+            f1.get(b3);
+            f1.op(OP.i32_xor);
+            f1.i32(-1640531527);
+            f1.op(OP.i32_mul);
+            f1.i32(12);
+            f1.op(OP.i32_shr_u);
+            f1.i32(2);
+            f1.op(OP.i32_shl);
+            f1.set(h);
+
+            f1.get(h); f1.load32(BT_HEAD_PTR); f1.set(cur);
+            f1.get(h); f1.get(p); f1.store32(BT_HEAD_PTR);
+
+            f1.get(n); f1.get(p); f1.op(OP.i32_sub); f1.tee(treeMax);
+            f1.i32(258); f1.op(OP.i32_gt_s); f1.if_(() => { f1.i32(258); f1.set(treeMax); });
+
+            f1.get(p); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl);
+            f1.tee(ptr1);
+            f1.i32(4); f1.op(OP.i32_add); f1.set(ptr0);
+            f1.i32(0); f1.set(len0);
+            f1.i32(0); f1.set(len1);
+            f1.i32(0); f1.set(depth);
+
+            f1.get(bestLen); f1.get(maxLen); f1.op(OP.i32_eq);
+            f1.if_(() => { f1.i32(4); f1.set(effDepth); }, () => { f1.get(maxDepth); f1.set(effDepth); });
+
+            f1.block(() => {
+              f1.loop(() => {
+                f1.get(cur); f1.get(minPos); f1.op(OP.i32_lt_s);
                 f1.if_(() => {
-                  f1.get(ptr1);
-                  f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl);
-                  f1.load32(BT_SON_PTR);
-                  f1.store32(BT_SON_PTR);
-                  f1.get(ptr0);
-                  f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl); f1.i32(4); f1.op(OP.i32_add);
-                  f1.load32(BT_SON_PTR);
-                  f1.store32(BT_SON_PTR);
-                }, () => {
                   f1.get(ptr0); f1.i32(-1); f1.store32(BT_SON_PTR);
                   f1.get(ptr1); f1.i32(-1); f1.store32(BT_SON_PTR);
+                  f1.br(2);
                 });
-                f1.br(2);
-              });
+                f1.get(depth); f1.get(effDepth); f1.op(OP.i32_ge_s);
+                f1.if_(() => {
+                  f1.get(ptr0); f1.i32(-1); f1.store32(BT_SON_PTR);
+                  f1.get(ptr1); f1.i32(-1); f1.store32(BT_SON_PTR);
+                  f1.br(2);
+                });
+                f1.get(depth); f1.i32(1); f1.op(OP.i32_add); f1.set(depth);
 
-              rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
-              rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
-              f1.op(OP.i32_lt_u);
-              f1.if_(() => {
-                f1.get(ptr1); f1.get(cur); f1.store32(BT_SON_PTR);
-                f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl); f1.i32(4); f1.op(OP.i32_add);
-                f1.tee(ptr1);
-                f1.load32(BT_SON_PTR);
-                f1.set(cur);
-                f1.get(l); f1.set(len1);
-              }, () => {
-                f1.get(ptr0); f1.get(cur); f1.store32(BT_SON_PTR);
-                f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl);
-                f1.tee(ptr0);
-                f1.load32(BT_SON_PTR);
-                f1.set(cur);
-                f1.get(l); f1.set(len0);
+                f1.get(len0); f1.get(len1); f1.op(OP.i32_lt_s);
+                f1.if_(() => { f1.get(len0); f1.set(l); }, () => { f1.get(len1); f1.set(l); });
+
+                f1.block(() => {
+                  f1.loop(() => {
+                    f1.get(l); f1.get(treeMax); f1.op(OP.i32_ge_s); f1.brIf(1);
+                    rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
+                    rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
+                    f1.op(OP.i32_ne); f1.brIf(1);
+                    f1.get(l); f1.i32(1); f1.op(OP.i32_add); f1.set(l);
+                    f1.br(0);
+                  });
+                });
+
+                f1.get(l); f1.get(maxLen); f1.op(OP.i32_lt_s);
+                f1.if_(() => { f1.get(l); f1.set(emitL); }, () => { f1.get(maxLen); f1.set(emitL); });
+
+                f1.get(emitL); f1.i32(3); f1.op(OP.i32_ge_s);
+                f1.if_(() => {
+                  f1.get(emitL); f1.get(bestLen); f1.op(OP.i32_gt_s);
+                  f1.if_(() => {
+                    f1.get(emitL); f1.set(bestLen);
+                    emitMatch(emitL, () => { f1.get(p); f1.get(cur); f1.op(OP.i32_sub); });
+                  });
+                });
+
+                f1.get(l); f1.get(treeMax); f1.op(OP.i32_eq);
+                f1.if_(() => {
+                  f1.get(treeMax); f1.i32(258); f1.op(OP.i32_eq);
+                  f1.if_(() => {
+                    f1.get(ptr1);
+                    f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl);
+                    f1.load32(BT_SON_PTR);
+                    f1.store32(BT_SON_PTR);
+                    f1.get(ptr0);
+                    f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl); f1.i32(4); f1.op(OP.i32_add);
+                    f1.load32(BT_SON_PTR);
+                    f1.store32(BT_SON_PTR);
+                  }, () => {
+                    f1.get(ptr0); f1.i32(-1); f1.store32(BT_SON_PTR);
+                    f1.get(ptr1); f1.i32(-1); f1.store32(BT_SON_PTR);
+                  });
+                  f1.br(2);
+                });
+
+                rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
+                rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
+                f1.op(OP.i32_lt_u);
+                f1.if_(() => {
+                  f1.get(ptr1); f1.get(cur); f1.store32(BT_SON_PTR);
+                  f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl); f1.i32(4); f1.op(OP.i32_add);
+                  f1.tee(ptr1);
+                  f1.load32(BT_SON_PTR);
+                  f1.set(cur);
+                  f1.get(l); f1.set(len1);
+                }, () => {
+                  f1.get(ptr0); f1.get(cur); f1.store32(BT_SON_PTR);
+                  f1.get(cur); f1.i32(32767); f1.op(OP.i32_and); f1.i32(3); f1.op(OP.i32_shl);
+                  f1.tee(ptr0);
+                  f1.load32(BT_SON_PTR);
+                  f1.set(cur);
+                  f1.get(l); f1.set(len0);
+                });
+                f1.br(0);
               });
-              f1.br(0);
             });
           });
 
@@ -1273,7 +1409,7 @@ function buildWasmModule(): WebAssembly.Module {
 
   const bodies = [
     encodeBody(f0, [[1, VAL_I32]]),
-    encodeBody(f1, [[28, VAL_I32]]),
+    encodeBody(f1, [[31, VAL_I32]]),
     encodeBody(f2, [[4, VAL_I32]]),
     encodeBody(f3, [[20, VAL_I32], [8, VAL_F64]]),
   ];
