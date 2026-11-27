@@ -556,6 +556,9 @@ let chunkMDist = new Uint16Array(chunkMCap);
 const chunkDpCost = new Float64Array(CHUNK_CAP + 1);
 const chunkBackLen = new Uint16Array(CHUNK_CAP + 1);
 const chunkBackDist = new Uint16Array(CHUNK_CAP + 1);
+const chunkBackJump = new Int32Array(CHUNK_CAP + 1);
+const chunkRun258Len = new Int32Array(CHUNK_CAP + 1);
+const chunkRun258Dist = new Uint8Array(CHUNK_CAP + 1);
 const chunkTmpSyms = new Uint16Array(CHUNK_CAP);
 const chunkTmpDists = new Uint16Array(CHUNK_CAP);
 
@@ -1009,6 +1012,21 @@ function optimizeChunkWithSeed(
   let stableRounds = 0;
   let rngState = jitterSeed >>> 0;
 
+  chunkRun258Len[B] = 0;
+  chunkRun258Dist[B] = 0;
+  for (let rel = B - 1; rel >= 0; rel--) {
+    const ms = chunkMatchStart[rel];
+    const me = chunkMatchStart[rel + 1];
+    if (me - ms === 1 && chunkMLen[ms] === 258 && chunkMDist[ms] <= 4) {
+      const d = chunkMDist[ms];
+      chunkRun258Dist[rel] = d;
+      chunkRun258Len[rel] = chunkRun258Dist[rel + 1] === d ? chunkRun258Len[rel + 1] + 1 : 1;
+    } else {
+      chunkRun258Dist[rel] = 0;
+      chunkRun258Len[rel] = 0;
+    }
+  }
+
   for (let iter = 0; iter < iterations; iter++) {
     if (iter === 0 && initLitFreqs === null) {
       for (let i = 0; i < 286; i++) litCost[i] = FIXED_LIT_LENS[i] || 9;
@@ -1069,16 +1087,79 @@ function optimizeChunkWithSeed(
       lenCostArr[l] = litCost[LEN_TO_SYM[l]] + LEN_TO_EBITS[l];
     }
 
+    const effFullSublen = iter >= iterations - 2 ? fullSublenLimit : Math.min(fullSublenLimit, 10);
+
+    let minLitCost = 1e9;
+    for (let i = 0; i < 256; i++) {
+      if (litCost[i] < minLitCost) minLitCost = litCost[i];
+    }
+
     chunkDpCost.fill(1e30, 0, B + 1);
+    chunkBackJump.fill(0, 0, B + 1);
     chunkDpCost[0] = 0;
 
     for (let rel = 0; rel < B; rel++) {
+      const rLen = chunkRun258Len[rel];
+      if (rLen >= 780) {
+        const d0 = chunkRun258Dist[rel];
+        const dc0 = distCost[DIST_TO_SYM[d0]] + DIST_TO_EBITS[d0];
+        const c258 = dc0 + lenCostArr[258];
+        const c257 = dc0 + lenCostArr[257];
+        const c3 = dc0 + lenCostArr[3];
+        if (c258 <= minLitCost * 258 && c258 * 257 <= c257 * 258 && c258 * 3 <= c3 * 258) {
+          const endHead = rel + 516;
+          for (let q = rel; q < endHead; q++) {
+            const qb = chunkDpCost[q];
+            const qLit = qb + litCost[raw[bStart + q]];
+            if (qLit < chunkDpCost[q + 1]) {
+              chunkDpCost[q + 1] = qLit;
+              chunkBackLen[q + 1] = 1;
+              chunkBackDist[q + 1] = 0;
+            }
+            let c = qb + c258;
+            if (c < chunkDpCost[q + 258]) {
+              chunkDpCost[q + 258] = c;
+              chunkBackLen[q + 258] = 258;
+              chunkBackDist[q + 258] = d0;
+            }
+            c = qb + c257;
+            if (c < chunkDpCost[q + 257]) {
+              chunkDpCost[q + 257] = c;
+              chunkBackLen[q + 257] = 257;
+              chunkBackDist[q + 257] = d0;
+            }
+            c = qb + c3;
+            if (c < chunkDpCost[q + 3]) {
+              chunkDpCost[q + 3] = c;
+              chunkBackLen[q + 3] = 3;
+              chunkBackDist[q + 3] = d0;
+            }
+          }
+          const E = rel + rLen;
+          for (let k = 0; k < 258; k++) {
+            const q = rel + 258 + k;
+            const steps = Math.floor((E - 1 - q) / 258);
+            const qDest = q + steps * 258;
+            const destCost = chunkDpCost[q] + steps * c258;
+            if (destCost < chunkDpCost[qDest]) {
+              chunkDpCost[qDest] = destCost;
+              chunkBackLen[qDest] = 258;
+              chunkBackDist[qDest] = d0;
+              chunkBackJump[qDest] = steps;
+            }
+          }
+          rel = E - 259;
+          continue;
+        }
+      }
+
       const base = chunkDpCost[rel];
       const cLit = base + litCost[raw[bStart + rel]];
       if (cLit < chunkDpCost[rel + 1]) {
         chunkDpCost[rel + 1] = cLit;
         chunkBackLen[rel + 1] = 1;
         chunkBackDist[rel + 1] = 0;
+        chunkBackJump[rel + 1] = 0;
       }
 
       const ms = chunkMatchStart[rel];
@@ -1104,18 +1185,21 @@ function optimizeChunkWithSeed(
           chunkDpCost[rel + 258] = c;
           chunkBackLen[rel + 258] = 258;
           chunkBackDist[rel + 258] = lastDist;
+          chunkBackJump[rel + 258] = 0;
         }
         c = dc + lenCostArr[257];
         if (c < chunkDpCost[rel + 257]) {
           chunkDpCost[rel + 257] = c;
           chunkBackLen[rel + 257] = 257;
           chunkBackDist[rel + 257] = lastDist;
+          chunkBackJump[rel + 257] = 0;
         }
         c = dc + lenCostArr[3];
         if (c < chunkDpCost[rel + 3]) {
           chunkDpCost[rel + 3] = c;
           chunkBackLen[rel + 3] = 3;
           chunkBackDist[rel + 3] = lastDist;
+          chunkBackJump[rel + 3] = 0;
         }
         continue;
       }
@@ -1126,13 +1210,14 @@ function optimizeChunkWithSeed(
         const d = chunkMDist[m];
         const dc = base + distCost[DIST_TO_SYM[d]] + DIST_TO_EBITS[d];
 
-        if (lMax <= fullSublenLimit) {
+        if (lMax <= effFullSublen) {
           for (let l = prevL + 1; l <= lMax; l++) {
             const c = dc + lenCostArr[l];
             if (c < chunkDpCost[rel + l]) {
               chunkDpCost[rel + l] = c;
               chunkBackLen[rel + l] = l;
               chunkBackDist[rel + l] = d;
+              chunkBackJump[rel + l] = 0;
             }
           }
         } else {
@@ -1143,6 +1228,7 @@ function optimizeChunkWithSeed(
               chunkDpCost[rel + l] = c;
               chunkBackLen[rel + l] = l;
               chunkBackDist[rel + l] = d;
+              chunkBackJump[rel + l] = 0;
             }
           }
           for (let bi = 0; bi < BUCKET_LENS.length; bi++) {
@@ -1154,6 +1240,7 @@ function optimizeChunkWithSeed(
               chunkDpCost[rel + l] = c;
               chunkBackLen[rel + l] = l;
               chunkBackDist[rel + l] = d;
+              chunkBackJump[rel + l] = 0;
             }
           }
           for (let l = Math.max(prevL + 1, lMax - 1); l <= lMax; l++) {
@@ -1162,6 +1249,7 @@ function optimizeChunkWithSeed(
               chunkDpCost[rel + l] = c;
               chunkBackLen[rel + l] = l;
               chunkBackDist[rel + l] = d;
+              chunkBackJump[rel + l] = 0;
             }
           }
         }
@@ -1172,6 +1260,16 @@ function optimizeChunkWithSeed(
     let cnt = 0;
     let pos = B;
     while (pos > 0) {
+      const jmp = chunkBackJump[pos];
+      if (jmp > 0) {
+        const d = chunkBackDist[pos];
+        for (let t = 0; t < jmp; t++) {
+          chunkTmpSyms[cnt] = 258;
+          chunkTmpDists[cnt++] = d;
+        }
+        pos -= jmp * 258;
+        continue;
+      }
       const l = chunkBackLen[pos];
       const d = chunkBackDist[pos];
       if (d === 0) {

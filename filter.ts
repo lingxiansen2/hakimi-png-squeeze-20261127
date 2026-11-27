@@ -275,7 +275,6 @@ export function buildForms(rgba: Uint8Array, width: number, height: number, info
       const byTsp = buildCooccurrenceOrder(rgba, width, height, cols);
 
       forms.push(makePaletteForm(rgba, byTsp, 'ct3-tsp'));
-      forms.push(makePaletteForm(rgba, byLum, 'ct3-lum'));
     }
   }
 
@@ -402,10 +401,12 @@ function stripBrute(
   stripRows: number,
   switchPen: number,
   refineBoundaries: boolean,
+  level = 3,
 ): Uint8Array {
   const numS = Math.ceil(height / stripRows);
   const stripFilters = new Uint8Array(numS);
   const raw = new Uint8Array(height * rowLen);
+  const zOpts = level === 5 ? { level: 5, memLevel: 9 } : STRIP_ZLIB_OPTS;
 
   let prevT = -1;
   for (let s = 0; s < numS; s++) {
@@ -420,7 +421,7 @@ function stripBrute(
       const len =
         deflateSync(
           mats[t].subarray(off0, off1),
-          before.length === 0 ? STRIP_ZLIB_OPTS : { ...STRIP_ZLIB_OPTS, dictionary: before },
+          before.length === 0 ? zOpts : { ...zOpts, dictionary: before },
         ).length + (prevT !== -1 && t !== prevT ? switchPen : 0);
       if (len < bestC) {
         bestC = len;
@@ -462,7 +463,7 @@ function stripBrute(
       trialBuf.set(mats[fR].subarray(offStart + cutOff, winEnd * rowLen), cutOff);
       const len = deflateSync(
         trialBuf,
-        before.length === 0 ? STRIP_ZLIB_OPTS : { ...STRIP_ZLIB_OPTS, dictionary: before },
+        before.length === 0 ? zOpts : { ...zOpts, dictionary: before },
       ).length;
       if (len < bestLen) {
         bestLen = len;
@@ -478,53 +479,6 @@ function stripBrute(
   }
 
   return assembleFromRowChoices(mats, rowChoices, height, rowLen);
-}
-
-/**
- * 2-Pass Global-Histogram Viterbi Filter DP (zero zlib calls, ~25ms).
- * Pass 1 seeds global residual byte probabilities from a coarse candidate;
- * Pass 2 minimizes global cross-entropy + RLE/vertical match discount + switch penalty.
- */
-function globalHistogramViterbi(
-  mats: Uint8Array[],
-  seedRaw: Uint8Array,
-  height: number,
-  stride: number,
-  bpp: number,
-  penalties: number[],
-): Array<{ name: string; raw: Uint8Array }> {
-  const rowLen = stride + 1;
-  const freq = new Int32Array(256);
-  for (let y = 0; y < height; y++) {
-    const off = y * rowLen + 1;
-    for (let i = 0; i < stride; i++) freq[seedRaw[off + i]]++;
-  }
-  const bitCost = new Float64Array(256);
-  const logTot = Math.log2(height * stride + 256);
-  for (let b = 0; b < 256; b++) bitCost[b] = logTot - Math.log2(freq[b] + 1);
-
-  const emit = new Float64Array(height * 5);
-  for (let y = 0; y < height; y++) {
-    const off = y * rowLen + 1;
-    const prevOff = (y - 1) * rowLen + 1;
-    for (let f = 0; f < 5; f++) {
-      const m = mats[f];
-      let bits = bitCost[f];
-      for (let i = 0; i < stride; i++) {
-        const v = m[off + i];
-        if (i >= 1 && m[off + i - 1] === v) bits += 1.0;
-        else if (i >= bpp && m[off + i - bpp] === v) bits += 1.25;
-        else if (y > 0 && m[prevOff + i] === v) bits += 1.4;
-        else bits += bitCost[v];
-      }
-      emit[y * 5 + f] = bits;
-    }
-  }
-
-  return penalties.map((pen) => ({
-    name: `ghv${pen}`,
-    raw: assembleFromRowChoices(mats, solveFilterViterbi(emit, height, pen), height, rowLen),
-  }));
 }
 
 function generateVariants(
@@ -584,17 +538,12 @@ function generateVariants(
   }
   out.push({ name: 'sum0', raw: assembleFromRowChoices(mats, solveFilterViterbi(emitSum, height, 0), height, rowLen), isStrip: false });
 
-  // Fast level-3 strip contextual brute-force (12 rows on <=3MB, 24 rows on >3MB)
+  // Contextual strip brute-force (12 rows level-3 on <=3MB, 24 rows level-5 on >3MB)
   const stripRaw =
     height * stride <= 3000000
-      ? stripBrute(mats, height, rowLen, 12, 20, true)
-      : stripBrute(mats, height, rowLen, 24, 28, true);
-  out.push({ name: height * stride <= 3000000 ? 's12p20' : 's24p28', raw: stripRaw, isStrip: true });
-
-  // 2-Pass Global-Histogram Viterbi Filter DP seeded from stripRaw
-  for (const g of globalHistogramViterbi(mats, stripRaw, height, stride, bpp, [48])) {
-    out.push({ name: g.name, raw: g.raw, isStrip: false });
-  }
+      ? stripBrute(mats, height, rowLen, 12, 20, true, 3)
+      : stripBrute(mats, height, rowLen, 24, 32, true, 5);
+  out.push({ name: height * stride <= 3000000 ? 's12p20' : 's24p32', raw: stripRaw, isStrip: true });
 
   return out;
 }
@@ -685,7 +634,7 @@ export function screenCandidates(
   let hasCt0F0 = false;
   for (let i = 0; i < prePool.length; i++) {
     const e = prePool[i];
-    if (promoted.length < 3 || (e.isStrip && !hasStrip) || (e.form.colourType === 0 && e.filterName === '0' && !hasCt0F0)) {
+    if (promoted.length < 2 || (e.isStrip && !hasStrip) || (e.form.colourType === 0 && e.filterName === '0' && !hasCt0F0)) {
       promoted.push(e);
       if (e.isStrip) hasStrip = true;
       if (e.form.colourType === 0 && e.filterName === '0') hasCt0F0 = true;

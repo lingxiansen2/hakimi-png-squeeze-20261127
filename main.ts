@@ -43,30 +43,36 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     let iterations: number;
     let btDepth: number;
     let maxBlocks: number;
+    let fullSublenLimit: number;
     if (rawLen <= 1000000) {
       const denseSmall = !isCt3 && cand.bestTotalBytes > 60000;
-      iterations = isCt3 ? 8 : (denseSmall ? 5 : 7);
-      btDepth = isCt3 ? 56 : (denseSmall ? 32 : 48);
-      maxBlocks = denseSmall ? 16 : 24;
+      iterations = isCt3 ? 12 : (denseSmall ? 11 : 10);
+      btDepth = isCt3 ? 128 : (denseSmall ? 48 : 128);
+      maxBlocks = isCt3 ? 4 : (denseSmall ? 20 : 24);
+      fullSublenLimit = isCt3 ? 258 : (denseSmall ? 24 : 64);
     } else if (rawLen <= 2000000) {
-      iterations = 5;
-      btDepth = 32;
-      maxBlocks = 20;
+      iterations = 10;
+      btDepth = 40;
+      maxBlocks = 16;
+      fullSublenLimit = 32;
     } else if (isDense) {
       iterations = 3;
       btDepth = 20;
       maxBlocks = 10;
+      fullSublenLimit = 8;
     } else if (cand.form.bpp <= 3) {
       const semiDense = cand.bestTotalBytes > 120000;
-      iterations = semiDense ? 8 : 5;
-      btDepth = semiDense ? 28 : 24;
-      maxBlocks = 18;
+      iterations = semiDense ? 16 : 12;
+      btDepth = semiDense ? 48 : 64;
+      maxBlocks = 32;
+      fullSublenLimit = semiDense ? 128 : 258;
     } else {
-      iterations = 3;
-      btDepth = 20;
-      maxBlocks = 16;
+      const midAlpha = cand.bestTotalBytes > 80000;
+      iterations = midAlpha ? 15 : 8;
+      btDepth = midAlpha ? 24 : 32;
+      maxBlocks = midAlpha ? 20 : 16;
+      fullSublenLimit = midAlpha ? 12 : 16;
     }
-    const fullSublenLimit = rawLen <= 1000000 ? 12 : 8;
     const dualSeed = false;
 
     const zop = zopfliZlib(cand.raw, {
