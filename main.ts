@@ -20,7 +20,7 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
   const densePhoto = rawLen0 > 2000000 && bestTotal > 240000;
 
   // Pick primary finalist cleanly:
-  // Never displace a palette ct3 winner; on channel images (ct 0/2/4/6), promote strip candidate when within 5.5%.
+  // Never displace a palette ct3 winner; on channel images (ct 0/2/4/6), promote strip candidate when within 7%.
   const finalists: ScreenedCandidate[] = [];
   const stripCand = candidates.find((c) => c.isStrip && c.form === candidates[0].form);
   if (
@@ -28,7 +28,7 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     candidates[0].form.colourType !== 3 &&
     !candidates[0].isStrip &&
     stripCand !== undefined &&
-    stripCand.bestTotalBytes <= Math.floor(bestTotal * 1.055)
+    stripCand.bestTotalBytes <= Math.floor(bestTotal * 1.07)
   ) {
     finalists.push(stripCand);
   } else {
@@ -44,8 +44,8 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     let btDepth: number;
     let maxBlocks: number;
     if (rawLen <= 1000000) {
-      iterations = isCt3 ? 8 : 6;
-      btDepth = isCt3 ? 48 : 38;
+      iterations = isCt3 ? 9 : 6;
+      btDepth = isCt3 ? 52 : 40;
       maxBlocks = 24;
     } else if (rawLen <= 2000000) {
       iterations = 5;
@@ -56,11 +56,11 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
       btDepth = 24;
       maxBlocks = 10;
     } else {
-      iterations = cand.form.bpp <= 3 ? 8 : 5;
-      btDepth = cand.form.bpp <= 3 ? 36 : 32;
-      maxBlocks = cand.form.bpp <= 3 ? 24 : 20;
+      iterations = cand.form.bpp <= 3 ? 10 : 5;
+      btDepth = cand.form.bpp <= 3 ? 40 : 32;
+      maxBlocks = 24;
     }
-    const fullSublenLimit = rawLen <= 1000000 ? 18 : 10;
+    const fullSublenLimit = rawLen <= 1000000 ? 20 : 10;
     const dualSeed = k === 0 && isCt3;
 
     const zop = zopfliZlib(cand.raw, {
