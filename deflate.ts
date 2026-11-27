@@ -1,4 +1,5 @@
 import { adler32 } from './png.ts';
+import { WasmDeflateEngine, CHUNK_CAP } from './wasm-deflate.ts';
 
 // RFC 1951 Static Tables
 const LEN_BASE = Int32Array.of(
@@ -540,38 +541,16 @@ function computeStepRle(raw: Uint8Array, step: number): Uint16Array {
   return rle;
 }
 
-// Cache-friendly module-level buffers (total ~15 MB, zero per-image GC)
-const CHUNK_CAP = 524288;
-const BT_HEAD_SIZE = 1 << 19; // 2 MB (L3-resident, 8x fewer collisions than 1<<16)
-const btHead = new Int32Array(BT_HEAD_SIZE);
-const btSon = new Int32Array(2 * 32768); // 256 KB (indexed by p & 32767, max dist 32767 -> zero aliasing)
+// Module-level buffers for lazy pre-splitting & WASM Zopfli engine
+const BUCKET_LENS = Uint16Array.of(
+  10, 12, 14, 16, 20, 26, 34, 44, 58, 76, 102, 134, 178, 226, 257, 258,
+);
+const wasmEngine = new WasmDeflateEngine(LEN_TO_SYM, LEN_TO_EBITS, DIST_TO_SYM, DIST_TO_EBITS, BUCKET_LENS);
+
 const lzHead = new Int32Array(1 << 17);
 const lzPrev = new Int32Array(32768);
-
-const chunkMatchStart = new Int32Array(CHUNK_CAP + 1);
-let chunkMCap = CHUNK_CAP * 4;
-let chunkMLen = new Uint16Array(chunkMCap);
-let chunkMDist = new Uint16Array(chunkMCap);
-
-const chunkDpCost = new Float64Array(CHUNK_CAP + 1);
-const chunkBackLen = new Uint16Array(CHUNK_CAP + 1);
-const chunkBackDist = new Uint16Array(CHUNK_CAP + 1);
-const chunkBackJump = new Int32Array(CHUNK_CAP + 1);
-const chunkRun258Len = new Int32Array(CHUNK_CAP + 1);
-const chunkRun258Dist = new Uint8Array(CHUNK_CAP + 1);
 const chunkTmpSyms = new Uint16Array(CHUNK_CAP);
 const chunkTmpDists = new Uint16Array(CHUNK_CAP);
-
-function ensureChunkMatchCap(need: number): void {
-  if (need <= chunkMCap) return;
-  while (need > chunkMCap) chunkMCap *= 2;
-  const nl = new Uint16Array(chunkMCap);
-  nl.set(chunkMLen);
-  chunkMLen = nl;
-  const nd = new Uint16Array(chunkMCap);
-  nd.set(chunkMDist);
-  chunkMDist = nd;
-}
 
 /**
  * Fast initial lazy LZ77 parse over the full stream for initial block splitting.
@@ -699,182 +678,6 @@ function fastLazyParse(
   return { syms, dists, bytePos, count };
 }
 
-/**
- * Populate BT3 matches for chunk [bStart, bEnd) into preallocated module-level chunk arrays,
- * maintaining btHead/btSon seamlessly across chunk boundaries.
- */
-function findChunkMatchesBT3(
-  raw: Uint8Array,
-  rle: Uint16Array,
-  rleBpp: Uint16Array | null,
-  bpp: number,
-  bStart: number,
-  bEnd: number,
-  maxDepth: number,
-  probeDists: number[],
-): number {
-  const B = bEnd - bStart;
-  const n = raw.length;
-  let mCount = 0;
-
-  for (let rel = 0; rel < B; rel++) {
-    chunkMatchStart[rel] = mCount;
-    const p = bStart + rel;
-    const maxLen = Math.min(258, B - rel);
-    if (maxLen < 3) continue;
-
-    const rl = rle[p];
-    const inLongRle1 = rl >= maxLen && p > 0 && raw[p - 1] === raw[p];
-    if (inLongRle1) {
-      ensureChunkMatchCap(mCount + 1);
-      chunkMLen[mCount] = maxLen;
-      chunkMDist[mCount++] = 1;
-      if ((p & 127) !== 0) continue;
-    }
-
-    const bppLen = rleBpp !== null && p >= bpp ? Math.min(maxLen, rleBpp[p - bpp]) : 0;
-    const inLongRleBpp = !inLongRle1 && bppLen >= maxLen;
-    if (inLongRleBpp) {
-      let bestPd = bpp;
-      const b0 = raw[p];
-      const b1 = raw[p + 1];
-      const b2 = raw[p + 2];
-      for (let pd = 2; pd < bpp; pd++) {
-        if (p >= pd && raw[p - pd] === b0 && raw[p - pd + 1] === b1 && raw[p - pd + 2] === b2 && raw[p - pd + maxLen - 1] === raw[p + maxLen - 1]) {
-          let l = 3;
-          const cur = p - pd;
-          while (l < maxLen && raw[cur + l] === raw[p + l]) l++;
-          if (l === maxLen) {
-            bestPd = pd;
-            break;
-          }
-        }
-      }
-      ensureChunkMatchCap(mCount + 1);
-      chunkMLen[mCount] = maxLen;
-      chunkMDist[mCount++] = bestPd;
-      if ((p & 127) !== 0) continue;
-    }
-
-    const inLongPeriodic = inLongRle1 || inLongRleBpp;
-    let bestLen = inLongPeriodic ? maxLen : 2;
-    if (!inLongPeriodic && rl >= 3 && p > 0 && raw[p - 1] === raw[p]) {
-      const l = Math.min(rl, maxLen);
-      ensureChunkMatchCap(mCount + 1);
-      chunkMLen[mCount] = l;
-      chunkMDist[mCount++] = 1;
-      bestLen = l;
-    }
-
-    if (p + 2 >= n) continue;
-    const b0 = raw[p];
-    const b1 = raw[p + 1];
-    const b2 = raw[p + 2];
-
-    if (!inLongPeriodic) {
-      for (let pd = 2; pd <= 4; pd++) {
-        if (pd === bpp && bppLen >= 3) {
-          if (bppLen > bestLen) {
-            bestLen = bppLen;
-            ensureChunkMatchCap(mCount + 1);
-            chunkMLen[mCount] = bppLen;
-            chunkMDist[mCount++] = bpp;
-            if (bestLen === maxLen) break;
-          }
-          continue;
-        }
-        if (p >= pd && raw[p - pd] === b0 && raw[p - pd + 1] === b1 && raw[p - pd + 2] === b2) {
-          if (bestLen < 3 || raw[p - pd + bestLen] === raw[p + bestLen]) {
-            let l = 3;
-            const cur = p - pd;
-            while (l < maxLen && raw[cur + l] === raw[p + l]) l++;
-            if (l > bestLen) {
-              bestLen = l;
-              ensureChunkMatchCap(mCount + 1);
-              chunkMLen[mCount] = l;
-              chunkMDist[mCount++] = pd;
-              if (bestLen === maxLen) break;
-            }
-          }
-        }
-      }
-    }
-
-    const h = Math.imul((b0 << 14) ^ (b1 << 7) ^ b2, 2654435761) >>> 13;
-    let cur = btHead[h];
-    btHead[h] = p;
-
-    // Max dist 32767 guarantees p & 32767 !== cur & 32767 (zero aliasing)
-    const minPos = Math.max(0, p - 32767);
-    const treeMax = Math.min(258, n - p);
-    let ptr0 = (p & 32767) * 2 + 1;
-    let ptr1 = (p & 32767) * 2;
-    let len0 = 0;
-    let len1 = 0;
-    let depth = 0;
-    const effDepth = bestLen === maxLen ? 4 : maxDepth;
-
-    while (true) {
-      if (cur < minPos || depth++ >= effDepth) {
-        btSon[ptr0] = -1;
-        btSon[ptr1] = -1;
-        break;
-      }
-      let l = len0 < len1 ? len0 : len1;
-      while (l < treeMax && raw[cur + l] === raw[p + l]) l++;
-      const emitL = l < maxLen ? l : maxLen;
-      if (emitL >= 3 && emitL > bestLen) {
-        bestLen = emitL;
-        ensureChunkMatchCap(mCount + 1);
-        chunkMLen[mCount] = emitL;
-        chunkMDist[mCount++] = p - cur;
-      }
-      if (l === treeMax) {
-        if (treeMax === 258) {
-          btSon[ptr1] = btSon[(cur & 32767) * 2];
-          btSon[ptr0] = btSon[(cur & 32767) * 2 + 1];
-        } else {
-          btSon[ptr0] = -1;
-          btSon[ptr1] = -1;
-        }
-        break;
-      }
-      if (raw[cur + l] < raw[p + l]) {
-        btSon[ptr1] = cur;
-        ptr1 = (cur & 32767) * 2 + 1;
-        cur = btSon[ptr1];
-        len1 = l;
-      } else {
-        btSon[ptr0] = cur;
-        ptr0 = (cur & 32767) * 2;
-        cur = btSon[ptr0];
-        len0 = l;
-      }
-    }
-
-    if (bestLen < maxLen && probeDists.length > 0) {
-      for (let pi = 0; pi < probeDists.length; pi++) {
-        const pd = probeDists[pi];
-        if (pd > p) break;
-        const cPos = p - pd;
-        if (raw[cPos] === b0 && raw[cPos + 1] === b1 && raw[cPos + 2] === b2 && raw[cPos + bestLen] === raw[p + bestLen]) {
-          let l = 3;
-          while (l < maxLen && raw[cPos + l] === raw[p + l]) l++;
-          if (l > bestLen) {
-            bestLen = l;
-            ensureChunkMatchCap(mCount + 1);
-            chunkMLen[mCount] = l;
-            chunkMDist[mCount++] = pd;
-            if (bestLen === maxLen) break;
-          }
-        }
-      }
-    }
-  }
-  chunkMatchStart[B] = mCount;
-  return mCount;
-}
-
 const tmpLitF = new Int32Array(286);
 const tmpDistF = new Int32Array(30);
 
@@ -969,10 +772,6 @@ function findBlockSplits(
   return splits;
 }
 
-const BUCKET_LENS = Uint16Array.of(
-  10, 12, 14, 16, 20, 26, 34, 44, 58, 76, 102, 134, 178, 226, 257, 258,
-);
-
 function optimizeChunkWithSeed(
   raw: Uint8Array,
   bStart: number,
@@ -1012,20 +811,7 @@ function optimizeChunkWithSeed(
   let stableRounds = 0;
   let rngState = jitterSeed >>> 0;
 
-  chunkRun258Len[B] = 0;
-  chunkRun258Dist[B] = 0;
-  for (let rel = B - 1; rel >= 0; rel--) {
-    const ms = chunkMatchStart[rel];
-    const me = chunkMatchStart[rel + 1];
-    if (me - ms === 1 && chunkMLen[ms] === 258 && chunkMDist[ms] <= 4) {
-      const d = chunkMDist[ms];
-      chunkRun258Dist[rel] = d;
-      chunkRun258Len[rel] = chunkRun258Dist[rel + 1] === d ? chunkRun258Len[rel + 1] + 1 : 1;
-    } else {
-      chunkRun258Dist[rel] = 0;
-      chunkRun258Len[rel] = 0;
-    }
-  }
+  wasmEngine.prepareRun258(B);
 
   for (let iter = 0; iter < iterations; iter++) {
     if (iter === 0 && initLitFreqs === null) {
@@ -1094,175 +880,26 @@ function optimizeChunkWithSeed(
       if (litCost[i] < minLitCost) minLitCost = litCost[i];
     }
 
-    chunkDpCost.fill(1e30, 0, B + 1);
-    chunkBackJump.fill(0, 0, B + 1);
-    chunkDpCost[0] = 0;
-
-    for (let rel = 0; rel < B; rel++) {
-      const rLen = chunkRun258Len[rel];
-      if (rLen >= 780) {
-        const d0 = chunkRun258Dist[rel];
-        const dc0 = distCost[DIST_TO_SYM[d0]] + DIST_TO_EBITS[d0];
-        const c258 = dc0 + lenCostArr[258];
-        const c257 = dc0 + lenCostArr[257];
-        const c3 = dc0 + lenCostArr[3];
-        if (c258 <= minLitCost * 258 && c258 * 257 <= c257 * 258 && c258 * 3 <= c3 * 258) {
-          const endHead = rel + 516;
-          for (let q = rel; q < endHead; q++) {
-            const qb = chunkDpCost[q];
-            const qLit = qb + litCost[raw[bStart + q]];
-            if (qLit < chunkDpCost[q + 1]) {
-              chunkDpCost[q + 1] = qLit;
-              chunkBackLen[q + 1] = 1;
-              chunkBackDist[q + 1] = 0;
-            }
-            let c = qb + c258;
-            if (c < chunkDpCost[q + 258]) {
-              chunkDpCost[q + 258] = c;
-              chunkBackLen[q + 258] = 258;
-              chunkBackDist[q + 258] = d0;
-            }
-            c = qb + c257;
-            if (c < chunkDpCost[q + 257]) {
-              chunkDpCost[q + 257] = c;
-              chunkBackLen[q + 257] = 257;
-              chunkBackDist[q + 257] = d0;
-            }
-            c = qb + c3;
-            if (c < chunkDpCost[q + 3]) {
-              chunkDpCost[q + 3] = c;
-              chunkBackLen[q + 3] = 3;
-              chunkBackDist[q + 3] = d0;
-            }
-          }
-          const E = rel + rLen;
-          for (let k = 0; k < 258; k++) {
-            const q = rel + 258 + k;
-            const steps = Math.floor((E - 1 - q) / 258);
-            const qDest = q + steps * 258;
-            const destCost = chunkDpCost[q] + steps * c258;
-            if (destCost < chunkDpCost[qDest]) {
-              chunkDpCost[qDest] = destCost;
-              chunkBackLen[qDest] = 258;
-              chunkBackDist[qDest] = d0;
-              chunkBackJump[qDest] = steps;
-            }
-          }
-          rel = E - 259;
-          continue;
-        }
-      }
-
-      const base = chunkDpCost[rel];
-      const cLit = base + litCost[raw[bStart + rel]];
-      if (cLit < chunkDpCost[rel + 1]) {
-        chunkDpCost[rel + 1] = cLit;
-        chunkBackLen[rel + 1] = 1;
-        chunkBackDist[rel + 1] = 0;
-        chunkBackJump[rel + 1] = 0;
-      }
-
-      const ms = chunkMatchStart[rel];
-      const me = chunkMatchStart[rel + 1];
-      if (ms === me) continue;
-
-      const lastM = me - 1;
-      const lastLen = chunkMLen[lastM];
-      const lastDist = chunkMDist[lastM];
-
-      if (
-        me - ms === 1 &&
-        lastDist <= 4 &&
-        lastLen === 258 &&
-        rel + 1 < B &&
-        chunkMatchStart[rel + 2] - chunkMatchStart[rel + 1] === 1 &&
-        chunkMDist[chunkMatchStart[rel + 1]] <= 4 &&
-        chunkMLen[chunkMatchStart[rel + 1]] === 258
-      ) {
-        const dc = base + distCost[DIST_TO_SYM[lastDist]] + DIST_TO_EBITS[lastDist];
-        let c = dc + lenCostArr[258];
-        if (c < chunkDpCost[rel + 258]) {
-          chunkDpCost[rel + 258] = c;
-          chunkBackLen[rel + 258] = 258;
-          chunkBackDist[rel + 258] = lastDist;
-          chunkBackJump[rel + 258] = 0;
-        }
-        c = dc + lenCostArr[257];
-        if (c < chunkDpCost[rel + 257]) {
-          chunkDpCost[rel + 257] = c;
-          chunkBackLen[rel + 257] = 257;
-          chunkBackDist[rel + 257] = lastDist;
-          chunkBackJump[rel + 257] = 0;
-        }
-        c = dc + lenCostArr[3];
-        if (c < chunkDpCost[rel + 3]) {
-          chunkDpCost[rel + 3] = c;
-          chunkBackLen[rel + 3] = 3;
-          chunkBackDist[rel + 3] = lastDist;
-          chunkBackJump[rel + 3] = 0;
-        }
-        continue;
-      }
-
-      let prevL = 2;
-      for (let m = ms; m < me; m++) {
-        const lMax = chunkMLen[m];
-        const d = chunkMDist[m];
-        const dc = base + distCost[DIST_TO_SYM[d]] + DIST_TO_EBITS[d];
-
-        if (lMax <= effFullSublen) {
-          for (let l = prevL + 1; l <= lMax; l++) {
-            const c = dc + lenCostArr[l];
-            if (c < chunkDpCost[rel + l]) {
-              chunkDpCost[rel + l] = c;
-              chunkBackLen[rel + l] = l;
-              chunkBackDist[rel + l] = d;
-              chunkBackJump[rel + l] = 0;
-            }
-          }
-        } else {
-          const denseEnd = Math.min(7, lMax);
-          for (let l = prevL + 1; l <= denseEnd; l++) {
-            const c = dc + lenCostArr[l];
-            if (c < chunkDpCost[rel + l]) {
-              chunkDpCost[rel + l] = c;
-              chunkBackLen[rel + l] = l;
-              chunkBackDist[rel + l] = d;
-              chunkBackJump[rel + l] = 0;
-            }
-          }
-          for (let bi = 0; bi < BUCKET_LENS.length; bi++) {
-            const l = BUCKET_LENS[bi];
-            if (l <= Math.max(prevL, denseEnd)) continue;
-            if (l >= lMax) break;
-            const c = dc + lenCostArr[l];
-            if (c < chunkDpCost[rel + l]) {
-              chunkDpCost[rel + l] = c;
-              chunkBackLen[rel + l] = l;
-              chunkBackDist[rel + l] = d;
-              chunkBackJump[rel + l] = 0;
-            }
-          }
-          for (let l = Math.max(prevL + 1, lMax - 1); l <= lMax; l++) {
-            const c = dc + lenCostArr[l];
-            if (c < chunkDpCost[rel + l]) {
-              chunkDpCost[rel + l] = c;
-              chunkBackLen[rel + l] = l;
-              chunkBackDist[rel + l] = d;
-              chunkBackJump[rel + l] = 0;
-            }
-          }
-        }
-        prevL = lMax;
-      }
-    }
+    const dpRes = wasmEngine.optimizeDP(
+      bStart,
+      B,
+      litCost,
+      distCost,
+      lenCostArr,
+      effFullSublen,
+      BUCKET_LENS.length,
+      minLitCost,
+    );
+    const backLen = dpRes.backLen;
+    const backDist = dpRes.backDist;
+    const backJump = dpRes.backJump;
 
     let cnt = 0;
     let pos = B;
     while (pos > 0) {
-      const jmp = chunkBackJump[pos];
+      const jmp = backJump[pos];
       if (jmp > 0) {
-        const d = chunkBackDist[pos];
+        const d = backDist[pos];
         for (let t = 0; t < jmp; t++) {
           chunkTmpSyms[cnt] = 258;
           chunkTmpDists[cnt++] = d;
@@ -1270,8 +907,8 @@ function optimizeChunkWithSeed(
         pos -= jmp * 258;
         continue;
       }
-      const l = chunkBackLen[pos];
-      const d = chunkBackDist[pos];
+      const l = backLen[pos];
+      const d = backDist[pos];
       if (d === 0) {
         chunkTmpSyms[cnt] = raw[bStart + pos - 1];
         chunkTmpDists[cnt++] = 0;
@@ -1319,11 +956,14 @@ function optimizeChunkWithSeed(
       bestLitFreqs = curLitFreqs;
       bestDistFreqs = curDistFreqs;
     }
-    if (actualBits === prevIterBits && cnt === prevIterCnt) {
+    if (
+      actualBits === prevIterBits && cnt === prevIterCnt ||
+      (iter >= 5 && iter < iterations - 2 && Math.abs(actualBits - prevIterBits) <= 8 && Math.abs(cnt - prevIterCnt) <= 2)
+    ) {
       stableRounds++;
       if (stableRounds >= 2 && iter >= 3 && iter < iterations - 2) {
         iter = Math.max(iter, iterations - 3);
-      } else if (stableRounds >= 2 && iter >= iterations - 2) {
+      } else if (stableRounds >= 2 && iter >= iterations - 2 && actualBits === prevIterBits) {
         break;
       }
     } else {
@@ -1398,7 +1038,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     probeDists.sort((a, b) => a - b);
   }
 
-  btHead.fill(-1);
+  wasmEngine.loadStream(raw, rle, rleBpp, probeDists);
 
   const optBlocks: Array<{
     bStart: number;
@@ -1416,7 +1056,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
 
   for (let bi = 0; bi < blockRanges.length; bi++) {
     const [bStart, bEnd, sStart, sEnd] = blockRanges[bi];
-    findChunkMatchesBT3(raw, rle, rleBpp, opts.bpp, bStart, bEnd, opts.btDepth, probeDists);
+    wasmEngine.findChunkMatches(n, opts.bpp, bStart, bEnd, opts.btDepth, probeDists.length, false);
 
     const initLitF = new Int32Array(286);
     const initDistF = new Int32Array(30);

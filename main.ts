@@ -20,19 +20,20 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
   const densePhoto = rawLen0 > 2000000 && bestTotal > 240000;
 
   // Deterministic finalist selection:
-  // Always keep ct3; on channel images, promote best strip candidate if within 7% of #1 zlib6
-  const finalists: ScreenedCandidate[] = [];
-  const stripCand = candidates.find((c) => c.isStrip && c.form === candidates[0].form);
+  // Trust SCREEN_OPTS (level 6) winner; on ct0 when uniform filter 0 is within 1.5% of a strip filter, prefer filter 0 (better Zopfli global matches, single run).
+  const finalists: ScreenedCandidate[] = [candidates[0]];
   if (
-    !densePhoto &&
-    candidates[0].form.colourType !== 3 &&
-    !candidates[0].isStrip &&
-    stripCand !== undefined &&
-    stripCand.bestTotalBytes <= Math.floor(bestTotal * 1.07)
+    candidates[0].form.colourType === 0 &&
+    candidates[0].isStrip &&
+    rawLen0 <= 1200000
   ) {
-    finalists.push(stripCand);
-  } else {
-    finalists.push(candidates[0]);
+    const f0 = candidates.find((c) => c.form === candidates[0].form && c.filterName === '0');
+    if (f0 !== undefined && f0.bestTotalBytes <= Math.floor(bestTotal * 1.015)) {
+      finalists[0] = f0;
+      bestCand = f0;
+      bestZlib = f0.bestZlib;
+      bestTotal = f0.bestTotalBytes;
+    }
   }
 
   for (let k = 0; k < finalists.length; k++) {
@@ -44,36 +45,36 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     let btDepth: number;
     let maxBlocks: number;
     let fullSublenLimit: number;
+    const dualSeed = false;
     if (rawLen <= 1000000) {
       const denseSmall = !isCt3 && cand.bestTotalBytes > 60000;
-      iterations = isCt3 ? 12 : (denseSmall ? 11 : 10);
-      btDepth = isCt3 ? 128 : (denseSmall ? 48 : 128);
-      maxBlocks = isCt3 ? 4 : (denseSmall ? 20 : 24);
-      fullSublenLimit = isCt3 ? 258 : (denseSmall ? 24 : 64);
+      iterations = 12;
+      btDepth = isCt3 ? (cand.bestTotalBytes < 16000 ? 128 : 96) : (denseSmall ? 64 : 80);
+      maxBlocks = isCt3 ? 4 : (denseSmall ? 20 : 16);
+      fullSublenLimit = 258;
     } else if (rawLen <= 2000000) {
-      iterations = 10;
-      btDepth = 40;
+      iterations = 11;
+      btDepth = 48;
       maxBlocks = 16;
-      fullSublenLimit = 32;
+      fullSublenLimit = 64;
     } else if (isDense) {
-      iterations = 3;
-      btDepth = 20;
+      iterations = 4;
+      btDepth = 18;
       maxBlocks = 10;
-      fullSublenLimit = 8;
+      fullSublenLimit = 10;
     } else if (cand.form.bpp <= 3) {
       const semiDense = cand.bestTotalBytes > 120000;
       iterations = semiDense ? 16 : 12;
-      btDepth = semiDense ? 48 : 64;
-      maxBlocks = 32;
-      fullSublenLimit = semiDense ? 128 : 258;
+      btDepth = 64;
+      maxBlocks = semiDense ? 20 : 8;
+      fullSublenLimit = 258;
     } else {
       const midAlpha = cand.bestTotalBytes > 80000;
-      iterations = midAlpha ? 15 : 8;
-      btDepth = midAlpha ? 24 : 32;
+      iterations = midAlpha ? 15 : 13;
+      btDepth = midAlpha ? 64 : 96;
       maxBlocks = midAlpha ? 20 : 16;
-      fullSublenLimit = midAlpha ? 12 : 16;
+      fullSublenLimit = 258;
     }
-    const dualSeed = false;
 
     const zop = zopfliZlib(cand.raw, {
       iterations,
