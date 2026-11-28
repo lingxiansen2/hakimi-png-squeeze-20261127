@@ -229,7 +229,7 @@ class CodeEmit {
 export const CHUNK_CAP = 2097152;
 export const BT_HEAD_SIZE = 1 << 20;
 export const HC3_HEAD_SIZE = 1 << 16;
-const MAX_MATCHES = CHUNK_CAP * 4;
+export const MAX_MATCHES = CHUNK_CAP * 4;
 
 // Fixed memory layout (for streams up to 4.5 MB; grows raw area if larger)
 const BT_HEAD_PTR = 0; // i32[1<<20] = 4,194,304 B
@@ -257,7 +257,8 @@ const PROBE_PTR = BUCKET_LENS_PTR + 64; // i32[16]
 const SYM_START_PTR = PROBE_PTR + 64; // u16[21] (symbols 265..285 starts)
 const SYM_ROW_PTR = SYM_START_PTR + 44; // u16[20] byte row offset ((lvl-1)<<12) in RMQ_PAIR
 const LOG2_PTR = SYM_ROW_PTR + 40; // u8[33]
-const RMQ_PAIR_PTR = (LOG2_PTR + 36 + 7) & ~7; // u64[5 * 512] = 20,480 B ((cost<<32)|pos)
+const MBASE_PTR = LOG2_PTR + 36; // i32[1] base index into MSTART_PTR
+const RMQ_PAIR_PTR = (MBASE_PTR + 4 + 7) & ~7; // u64[5 * 512] = 20,480 B ((cost<<32)|pos)
 const RAW_BASE_PTR = (RMQ_PAIR_PTR + 5 * 512 * 8 + 7) & ~7; // dynamic stream region starts here
 
 // Aliased lzRow buffers inside BT_HEAD_PTR (4MB, idle during filter selection)
@@ -1087,8 +1088,8 @@ function buildWasmModule(): WebAssembly.Module {
     f2.block(() => {
       f2.loop(() => {
         f2.get(rel); f2.get(B); f2.op(OP.i32_ge_s); f2.brIf(1);
-        f2.get(rel); f2.i32(2); f2.op(OP.i32_shl); f2.load32(MSTART_PTR); f2.set(ms);
-        f2.get(rel); f2.i32(1); f2.op(OP.i32_add); f2.i32(2); f2.op(OP.i32_shl); f2.load32(MSTART_PTR); f2.set(me);
+        f2.get(rel); f2.i32(0); f2.load32(MBASE_PTR); f2.op(OP.i32_add); f2.i32(2); f2.op(OP.i32_shl); f2.load32(MSTART_PTR); f2.set(ms);
+        f2.get(rel); f2.i32(0); f2.load32(MBASE_PTR); f2.op(OP.i32_add); f2.i32(1); f2.op(OP.i32_add); f2.i32(2); f2.op(OP.i32_shl); f2.load32(MSTART_PTR); f2.set(me);
 
         f2.get(me); f2.get(ms); f2.op(OP.i32_sub); f2.i32(1); f2.op(OP.i32_eq);
         f2.if_(
@@ -1144,7 +1145,8 @@ function buildWasmModule(): WebAssembly.Module {
     const a = 24, b = 25, winLen = 26, lvl = 27, k = 28, rowBase = 29, idxA = 30, idxB = 31;
     const cA = 32, cB = 33, S = 34, tailEnd = 35, steps = 36, qDest = 37, c258 = 38, c257 = 39, c3 = 40;
     const bi = 41, l = 42;
-    const pA = 43, pB = 44;
+    const tailLimit = 43;
+    const pA = 44, pB = 45;
 
     const distCostExpr = (dExpr: () => void) => {
       dExpr(); f3.load8u(DIST_TO_SYM_PTR); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DIST_COST_PTR);
@@ -1182,6 +1184,7 @@ function buildWasmModule(): WebAssembly.Module {
     };
 
     // Init backJump[0..B] = 0
+    f3.get(B); f3.i32(258); f3.op(OP.i32_sub); f3.set(tailLimit);
     f3.i32(BACK_JUMP_PTR); f3.i32(0); f3.get(B); f3.i32(1); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.memFill();
 
     // Init dpCost[B+1 .. B+260] = 0xffffffff and (if useRmq) RMQ[B+32 .. B]
@@ -1415,8 +1418,8 @@ function buildWasmModule(): WebAssembly.Module {
           f3.i32(1); f3.set(bestL);
           f3.i32(0); f3.set(bestD);
 
-          f3.get(rel); f3.i32(2); f3.op(OP.i32_shl); f3.load32(MSTART_PTR); f3.set(ms);
-          f3.get(rel); f3.i32(1); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(MSTART_PTR); f3.set(me);
+          f3.get(rel); f3.i32(0); f3.load32(MBASE_PTR); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(MSTART_PTR); f3.set(ms);
+          f3.get(rel); f3.i32(0); f3.load32(MBASE_PTR); f3.op(OP.i32_add); f3.i32(1); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(MSTART_PTR); f3.set(me);
 
           f3.get(ms); f3.get(me); f3.op(OP.i32_lt_s);
           f3.if_(() => {
@@ -1427,6 +1430,13 @@ function buildWasmModule(): WebAssembly.Module {
               f3.loop(() => {
                 f3.get(m); f3.get(me); f3.op(OP.i32_ge_s); f3.brIf(1);
                 f3.get(m); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MLEN_PTR); f3.set(lMax);
+                f3.get(rel); f3.get(tailLimit); f3.op(OP.i32_gt_s);
+                f3.if_(() => {
+                  f3.get(B); f3.get(rel); f3.op(OP.i32_sub); f3.tee(c);
+                  f3.get(lMax); f3.op(OP.i32_lt_s);
+                  f3.if_(() => { f3.get(c); f3.set(lMax); });
+                  f3.get(lMax); f3.i32(3); f3.op(OP.i32_lt_s); f3.brIf(2);
+                });
                 f3.get(m); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MDIST_PTR); f3.set(d);
                 distCostExpr(() => f3.get(d)); f3.set(dc);
 
@@ -1982,7 +1992,7 @@ function buildWasmModule(): WebAssembly.Module {
     encodeBody(f0, [[1, VAL_I32]]),
     encodeBody(f1, [[32, VAL_I32]]),
     encodeBody(f2, [[4, VAL_I32]]),
-    encodeBody(f3, [[37, VAL_I32], [2, VAL_I64]]),
+    encodeBody(f3, [[38, VAL_I32], [2, VAL_I64]]),
     encodeBody(f4, [[1, VAL_I32]]),
     encodeBody(f5, [[7, VAL_I32]]),
     encodeBody(f6, [[20, VAL_I32]]),
@@ -2163,7 +2173,12 @@ export class WasmDeflateEngine {
     return mCount;
   }
 
-  prepareRun258(B: number): void {
+  setMBase(mBase: number): void {
+    this.i32[MBASE_PTR >>> 2] = mBase;
+  }
+
+  prepareRun258(B: number, mBase = 0): void {
+    this.i32[MBASE_PTR >>> 2] = mBase;
     this.fnPrepareRun258(B);
   }
 
@@ -2176,7 +2191,9 @@ export class WasmDeflateEngine {
     minLitCostU32: number,
     useRmq: number,
     numBuckets: number,
+    mBase = 0,
   ): { backLen: Uint16Array; backDist: Uint16Array; backJump: Int32Array } {
+    this.i32[MBASE_PTR >>> 2] = mBase;
     this.u32.set(litCostU32, LIT_COST_PTR >>> 2);
     this.u32.set(distCostU32, DIST_COST_PTR >>> 2);
     this.u32.set(lenCostU32, LEN_COST_PTR >>> 2);

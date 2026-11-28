@@ -57,25 +57,26 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
       const denseSmall = !isCt3 && cand.bestTotalBytes > 60000;
       const isS36 = cand.filterName === 'vs36p72' || cand.filterName.startsWith('vs8p12bi');
       const richCt3 = isCt3 && cand.bestTotalBytes > 15000;
-      iterations = isCt3 ? (richCt3 ? 13 : 16) : (denseSmall ? 10 : (isS36 ? 11 : 10));
-      btDepth = isCt3 ? (richCt3 ? 384 : 512) : (denseSmall ? 192 : (isS36 ? 384 : 128));
+      iterations = isCt3 ? (richCt3 ? 12 : 16) : (denseSmall ? 7 : (isS36 ? 10 : 10));
+      btDepth = isCt3 ? (richCt3 ? 384 : 512) : (denseSmall ? 112 : (isS36 ? 256 : 128));
       maxBlocks = isCt3 ? (richCt3 ? 12 : 24) : (isS36 ? 24 : 16);
       fullSublenLimit = 258;
       dualSeed = denseSmall;
       basins = isCt3 ? (richCt3 ? 1 : 3) : (denseSmall ? 2 : 1);
-      reDpIters = isCt3 ? (richCt3 ? 4 : 6) : (denseSmall ? 3 : (isS36 ? 2 : 0));
-      bottomUpSplit = denseSmall;
-      rmqLastIters = isCt3 && !richCt3 ? 1 : 999;
+      reDpIters = isCt3 ? (richCt3 ? 4 : 6) : (denseSmall ? 1 : (isS36 ? 1 : 0));
+      bottomUpSplit = false;
+      rmqLastIters = isCt3 && !richCt3 ? 1 : (denseSmall ? 2 : (isS36 ? 4 : (richCt3 ? 4 : 999)));
+      refItersCap = denseSmall ? 4 : 8;
       rleModel = (isCt3 && cand.filterName === 'exactUp2') || isS36;
       if ((!isCt3 && !denseSmall) || cand.filterName === 'exactUp2') fineSplit = true;
     } else if (rawLen <= 2000000) {
-      iterations = 14;
-      btDepth = 128;
+      iterations = 10;
+      btDepth = 96;
       maxBlocks = 16;
       fullSublenLimit = 128;
       basins = 1;
       bottomUpSplit = false;
-      rmqLastIters = 4;
+      rmqLastIters = 2;
     } else if (isDense) {
       iterations = 7;
       btDepth = 48;
@@ -86,15 +87,15 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
       rmqLastIters = 2;
     } else if (cand.form.bpp <= 3) {
       const semiDense = cand.bestTotalBytes > 120000;
-      iterations = semiDense ? 11 : 7;
-      btDepth = semiDense ? 112 : 256;
+      iterations = semiDense ? 6 : 7;
+      btDepth = semiDense ? 96 : 160;
       maxBlocks = semiDense ? 14 : 16;
       fullSublenLimit = 258;
       basins = 3;
-      reDpIters = semiDense ? 3 : 0;
+      reDpIters = 0;
       bottomUpSplit = semiDense;
-      rmqLastIters = semiDense ? 3 : 999;
-      refItersCap = semiDense ? 5 : 7;
+      rmqLastIters = semiDense ? 2 : 999;
+      refItersCap = 4;
       rleModel = true;
       if (!semiDense) {
         chunkCap = 2097152;
@@ -103,15 +104,15 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     } else {
       const midAlpha = cand.bestTotalBytes > 80000;
       iterations = midAlpha ? 6 : 7;
-      btDepth = midAlpha ? 256 : 192;
-      maxBlocks = 36;
+      btDepth = midAlpha ? 160 : 112;
+      maxBlocks = 32;
       fullSublenLimit = 258;
       basins = midAlpha || cand.bestTotalBytes >= 55000 ? 3 : 1;
-      reDpIters = midAlpha ? 1 : 3;
-      bottomUpSplit = !midAlpha;
-      rmqLastIters = midAlpha ? 3 : 999;
+      reDpIters = 0;
+      bottomUpSplit = false;
+      rmqLastIters = 999;
       fineSplit = true;
-      refItersCap = midAlpha ? 6 : 7;
+      refItersCap = 3;
       if (!midAlpha) {
         chunkCap = 2097152;
         rleModel = true;

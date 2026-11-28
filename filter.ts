@@ -530,43 +530,58 @@ function viterbiStrip(
     const dictLen = off0 - dictStartOff;
     const psStart = dictLen > 0 ? Math.floor(Math.floor(dictStartOff / rowLen) / stripRows) : s;
     const cands: Array<{ st: (typeof states)[number]; f: number; cost: number }> = [];
+    const windowCache = new Map<string, Int32Array>();
+    const tf0 = topFilters !== null ? topFilters[s * 3] : 0;
+    const tf1 = topFilters !== null ? topFilters[s * 3 + 1] : 0;
+    const tf2 = topFilters !== null ? topFilters[s * 3 + 2] : 0;
     for (let si = 0; si < states.length; si++) {
       const st = states[si];
+      let winKey = '';
       if (dictLen > 0) {
-        for (let ps = psStart; ps < s; ps++) {
-          const p0 = Math.max(dictStartOff, ps * stripRows * rowLen);
-          const p1 = Math.min(off0, (ps + 1) * stripRows * rowLen);
-          dictScratch.set(mats[st.filters[ps]].subarray(p0, p1), p0 - dictStartOff);
+        for (let ps = psStart; ps < s; ps++) winKey += st.filters[ps];
+      }
+      let cachedLens = windowCache.get(winKey);
+      if (cachedLens === undefined) {
+        cachedLens = new Int32Array(5).fill(-1);
+        windowCache.set(winKey, cachedLens);
+        if (dictLen > 0) {
+          for (let ps = psStart; ps < s; ps++) {
+            const p0 = Math.max(dictStartOff, ps * stripRows * rowLen);
+            const p1 = Math.min(off0, (ps + 1) * stripRows * rowLen);
+            dictScratch.set(mats[st.filters[ps]].subarray(p0, p1), p0 - dictStartOff);
+          }
+          zOptsDict.dictionary = dictScratch.subarray(0, dictLen);
         }
       }
-      const before = dictScratch.subarray(0, dictLen);
-      if (dictLen > 0) zOptsDict.dictionary = before;
       if (topFilters !== null) {
-        const f0 = topFilters[s * 3];
-        const f1 = topFilters[s * 3 + 1];
-        const f2 = topFilters[s * 3 + 2];
         const tryList =
-          st.f !== -1 && st.f !== f0 && st.f !== f1 && st.f !== f2
-            ? [f0, f1, f2, st.f]
-            : [f0, f1, f2];
+          st.f !== -1 && st.f !== tf0 && st.f !== tf1 && st.f !== tf2
+            ? [tf0, tf1, tf2, st.f]
+            : [tf0, tf1, tf2];
         for (let ti = 0; ti < tryList.length; ti++) {
           const t = tryList[ti];
-          const len =
-            deflateSync(
+          let rawLen = cachedLens[t];
+          if (rawLen < 0) {
+            rawLen = deflateSync(
               mats[t].subarray(off0, off1),
               dictLen === 0 ? zOpts : zOptsDict,
-            ).length + (st.f !== -1 && t !== st.f ? switchPen : 0);
-          cands.push({ st, f: t, cost: st.cost + len });
+            ).length;
+            cachedLens[t] = rawLen;
+          }
+          cands.push({ st, f: t, cost: st.cost + rawLen + (st.f !== -1 && t !== st.f ? switchPen : 0) });
         }
       } else {
         for (let t = 0; t < 5; t++) {
           if (t === 3 && stripRows >= 2) continue;
-          const len =
-            deflateSync(
+          let rawLen = cachedLens[t];
+          if (rawLen < 0) {
+            rawLen = deflateSync(
               mats[t].subarray(off0, off1),
               dictLen === 0 ? zOpts : zOptsDict,
-            ).length + (st.f !== -1 && t !== st.f ? switchPen : 0);
-          cands.push({ st, f: t, cost: st.cost + len });
+            ).length;
+            cachedLens[t] = rawLen;
+          }
+          cands.push({ st, f: t, cost: st.cost + rawLen + (st.f !== -1 && t !== st.f ? switchPen : 0) });
         }
       }
     }
@@ -1026,8 +1041,9 @@ function generateVariants(
   const rowLen = stride + 1;
   const out: Array<{ name: string; raw: Uint8Array; isStrip: boolean }> = [];
 
-  if (mode === 'channels' && height * stride > 1200000) {
+  if (mode === 'channels' && (height * stride > 1200000 || baseEstBytes > 60000)) {
     out.push({ name: '0', raw: mats[0], isStrip: false });
+    if (height * stride <= 1200000) out.push({ name: '1', raw: mats[1], isStrip: false });
     out.push({ name: '4', raw: mats[4], isStrip: false });
   } else {
     for (let f = 0; f < 5; f++) {
@@ -1097,7 +1113,7 @@ function generateVariants(
     if (baseEstBytes > 300000) {
       out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 4, 1, 4, false), isStrip: true });
     } else if (baseEstBytes > 120000) {
-      const vs3 = viterbiStrip(mats, height, rowLen, 3, 5, true, 5, 3, 4, false, constants.Z_FILTERED, false, 5);
+      const vs3 = viterbiStrip(mats, height, rowLen, 3, 5, true, 4, 3, 4, false, constants.Z_FILTERED, false, 4);
       out.push({ name: 'vs3p5F', raw: vs3, isStrip: true });
       const vs3Dup = applyExactDupUpNz(vs3, samples, height, stride);
       if (vs3Dup !== null) out.push({ name: 'vs3p5Fd', raw: vs3Dup, isStrip: true });
@@ -1106,7 +1122,7 @@ function generateVariants(
       out.push({ name: 'vs18p36', raw: vs18, isStrip: true });
       out.push({
         name: 'vs18p36g',
-        raw: lzRowRefine(mats, vs18, height, rowLen, bpp, [[12, 3, 4, 32]], [0, 1, 2, 3, 4], true),
+        raw: lzRowRefine(mats, vs18, height, rowLen, bpp, [[12, 3, 4, 24]], [0, 1, 2, 3, 4], true),
         isStrip: true,
       });
     }
@@ -1114,15 +1130,15 @@ function generateVariants(
     if (baseEstBytes > 300000) {
       out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 4, 1, 4, false), isStrip: true });
     } else if (baseEstBytes > 130000) {
-      const vs28 = viterbiStrip(mats, height, rowLen, 28, 36, true, 6, 3, 4, false, constants.Z_FILTERED);
-      out.push({ name: 'vs28p36b', raw: lzRowRefine(mats, vs28, height, rowLen, bpp, [[16, 3, 4, 24], [8, 3, 4, 24], [4, 3, 4, 24]]), isStrip: true });
+      const vs28 = viterbiStrip(mats, height, rowLen, 28, 36, true, 5, 3, 4, false, constants.Z_FILTERED);
+      out.push({ name: 'vs28p36b', raw: lzRowRefine(mats, vs28, height, rowLen, bpp, [[16, 3, 4, 16], [8, 3, 4, 16], [4, 3, 4, 16]]), isStrip: true });
     } else {
       const vs8 = viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false);
       out.push({ name: 'vs8p12', raw: vs8, isStrip: true });
       if (deflateSync(vs8, FAST_OPTS).length < 95000) {
         out.push({
           name: 'vs8p12g',
-          raw: lzRowRefine(mats, vs8, height, rowLen, bpp, [[16, 3, 4, 32], [8, 3, 4, 32]], [0, 1, 2, 3, 4], false),
+          raw: lzRowRefine(mats, vs8, height, rowLen, bpp, [[16, 3, 4, 12], [8, 3, 4, 12]], [0, 1, 2, 3, 4], false),
           isStrip: true,
         });
       }
@@ -1176,17 +1192,10 @@ export function screenCandidates(
 
   for (let fi = 0; fi < forms.length; fi++) {
     const form = forms[fi];
-    const skipCt3Filters = form.colourType === 3 && info.grey && (info.colours?.length ?? 0) >= 128;
+    if (form.colourType === 3 && info.grey && (info.colours?.length ?? 0) >= 128) continue;
     let variants: Array<{ name: string; raw: Uint8Array; isStrip: boolean }>;
     let cachedZ4: Buffer | null = null;
-    if (skipCt3Filters) {
-      const rowLen = width * form.bpp + 1;
-      const m0 = new Uint8Array(height * rowLen);
-      for (let y = 0; y < height; y++) {
-        m0.set(form.samples.subarray(y * width, (y + 1) * width), y * rowLen + 1);
-      }
-      variants = [{ name: '0', raw: m0, isStrip: false }];
-    } else {
+    {
       let mode: 'ct3-primary' | 'ct3-secondary' | 'channels';
       if (form.colourType === 3) {
         mode = form.label === 'ct3-count' ? 'ct3-primary' : 'ct3-secondary';
@@ -1250,14 +1259,18 @@ export function screenCandidates(
       ];
       for (const [ordLabel, ordCols] of ordModes) {
         const ordForm = makePaletteForm(rgba, ordCols, ordLabel);
-        const ordMats = precomputeRawMatrices(ordForm.samples, width, height, 1);
-        const ordEx = buildExactUp(ordMats[0], ordForm.samples, height, width, 1);
-        const ordRaw = ordEx ?? ordMats[0];
+        const ordRowLen = width + 1;
+        const ordMat0 = new Uint8Array(height * ordRowLen);
+        for (let y = 0; y < height; y++) {
+          ordMat0.set(ordForm.samples.subarray(y * width, (y + 1) * width), y * ordRowLen + 1);
+        }
+        const ordEx = buildExactUp(ordMat0, ordForm.samples, height, width, 1);
+        const ordRaw = ordEx ?? ordMat0;
         let oz = deflateSync(ordRaw, SCREEN_OPTS);
         let ordName = ordEx !== null ? 'exactUp' : '0';
         let bestOrdRaw = ordRaw;
         if (ordEx !== null) {
-          const ordEx2 = buildExactUp(ordMats[0], ordForm.samples, height, width, 2);
+          const ordEx2 = buildExactUp(ordMat0, ordForm.samples, height, width, 2);
           if (ordEx2 !== null && rawDigest(ordEx2) !== rawDigest(ordEx)) {
             const oz2 = deflateSync(ordEx2, SCREEN_OPTS);
             if (oz2.length < oz.length) {

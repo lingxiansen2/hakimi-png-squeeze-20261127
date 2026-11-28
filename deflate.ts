@@ -1,5 +1,5 @@
 import { adler32 } from './png.ts';
-import { WasmDeflateEngine, CHUNK_CAP } from './wasm-deflate.ts';
+import { WasmDeflateEngine, CHUNK_CAP, MAX_MATCHES } from './wasm-deflate.ts';
 
 // RFC 1951 Static Tables
 const LEN_BASE = Int32Array.of(
@@ -1474,6 +1474,7 @@ function optimizeChunkWithSeed(
   exactOnly = false,
   rmqLastIters = 999,
   rleModel = false,
+  mBase = 0,
 ): {
   syms: Uint16Array;
   dists: Uint16Array;
@@ -1506,7 +1507,7 @@ function optimizeChunkWithSeed(
   let stableRounds = 0;
   let rngState = jitterSeed >>> 0;
 
-  wasmEngine.prepareRun258(B);
+  wasmEngine.prepareRun258(B, mBase);
 
   for (let iter = 0; iter < iterations; iter++) {
     if (iter === 0 && initLitFreqs === null) {
@@ -1585,6 +1586,7 @@ function optimizeChunkWithSeed(
       minLitCostU32,
       useRmq,
       BUCKET_LENS.length,
+      mBase,
     );
     const backLen = dpRes.backLen;
     const backDist = dpRes.backDist;
@@ -1646,7 +1648,8 @@ function optimizeChunkWithSeed(
     }
     if (
       actualBits === prevIterBits && cnt === prevIterCnt ||
-      (iter >= 5 && iter < iterations - 2 && Math.abs(actualBits - prevIterBits) <= 8 && Math.abs(cnt - prevIterCnt) <= 2)
+      (iter >= 5 && iter < iterations - 2 && Math.abs(actualBits - prevIterBits) <= 8 && Math.abs(cnt - prevIterCnt) <= 2) ||
+      (B > 250000 && initLitFreqs !== null && !exactOnly && iter >= 3 && actualBits >= bestBits && Math.abs(actualBits - prevIterBits) <= 8)
     ) {
       stableRounds++;
       if (stableRounds >= 2 && iter >= 3 && iter < iterations - 2) {
@@ -1806,9 +1809,23 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
   let totalOptSyms = 0;
   let origTotalBits = 0;
 
+  let fullMatchesCached = false;
+  let needResetAfterFull = false;
+  if (n <= CHUNK_CAP && (blockRanges.length > 1 || (opts.reDpIters ?? 0) > 0)) {
+    const fullM = wasmEngine.findChunkMatches(n, opts.bpp, 0, n, opts.btDepth, probeDists.length, false);
+    if (fullM < MAX_MATCHES) {
+      fullMatchesCached = true;
+    } else {
+      needResetAfterFull = true;
+    }
+  }
+
   for (let bi = 0; bi < blockRanges.length; bi++) {
     const [bStart, bEnd, sStart, sEnd] = blockRanges[bi];
-    wasmEngine.findChunkMatches(n, opts.bpp, bStart, bEnd, opts.btDepth, probeDists.length, false);
+    if (!fullMatchesCached) {
+      wasmEngine.findChunkMatches(n, opts.bpp, bStart, bEnd, opts.btDepth, probeDists.length, bi === 0 && needResetAfterFull);
+    }
+    const chunkMBase = fullMatchesCached ? bStart : 0;
 
     const initLitF = new Int32Array(286);
     const initDistF = new Int32Array(30);
@@ -1830,26 +1847,27 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     const isMatchHeavy = chunkLits * 12 < (sEnd - sStart);
     const numBasins = numBasinsRaw >= 3 && isMatchHeavy && bEnd - bStart < 250000 ? 1 : numBasinsRaw;
     const rmqLast = opts.rmqLastIters ?? 999;
-    const useMultiScout = numBasins >= 3 && opts.iterations >= 4;
+    const useMultiScout = numBasins >= 2 && opts.iterations >= 4;
+    const scoutIters = Math.min(n > 2000000 ? 2 : 3, opts.iterations);
     let opt = optimizeChunkWithSeed(
       raw,
       bStart,
       bEnd,
       initLitF,
       initDistF,
-      useMultiScout ? Math.min(3, opts.iterations) : opts.iterations,
+      useMultiScout ? scoutIters : opts.iterations,
       0,
       useMultiScout ? Math.min(opts.fullSublenLimit, 10) : opts.fullSublenLimit,
       false,
       useMultiScout ? 1 : rmqLast,
       rleModel,
+      chunkMBase,
     );
 
     if (numBasins >= 2 && opts.iterations >= 4) {
-      const scoutIters = numBasins >= 3 ? Math.min(3, opts.iterations) : Math.min(8, opts.iterations);
-      const scoutSub = numBasins >= 3 ? Math.min(opts.fullSublenLimit, 10) : opts.fullSublenLimit;
+      const scoutSub = Math.min(opts.fullSublenLimit, 10);
       const candSeeds: Array<[Int32Array | null, Int32Array | null, number]> =
-        numBasins === 3 ? [] : [[null, null, 0x9e3779b9]];
+        numBasins >= 3 ? [] : [[null, null, 0x9e3779b9]];
       if (numBasins >= 3 && opts.iterations >= 4) {
         if (isMatchHeavy) {
           // Match-heavy blocks (e.g. len3=0 from fastLazyParse): scout Fixed-Huffman basin so dead short symbols unlock
@@ -1868,14 +1886,14 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       let bestAlt: ReturnType<typeof optimizeChunkWithSeed> | null = null;
       for (let si = 0; si < candSeeds.length; si++) {
         const [lf, df, seed] = candSeeds[si];
-        const sc = optimizeChunkWithSeed(raw, bStart, bEnd, lf, df, scoutIters, seed, scoutSub, false, 999, rleModel);
+        const sc = optimizeChunkWithSeed(raw, bStart, bEnd, lf, df, scoutIters, seed, scoutSub, false, 1, rleModel, chunkMBase);
         if (bestAlt === null || sc.bits < bestAlt.bits) bestAlt = sc;
       }
       if (bestAlt !== null) {
         const origOpt = opt;
         const scoutWon = bestAlt.bits < opt.bits;
         if (scoutWon) opt = bestAlt;
-        if (numBasins >= 3) {
+        if (numBasins >= 2) {
           const refIters = useFine ? Math.min(opts.refItersCap ?? 8, opts.iterations) : Math.min(5, opts.iterations);
           const ref = optimizeChunkWithSeed(
             raw,
@@ -1889,22 +1907,24 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
             false,
             rmqLast,
             rleModel,
+            chunkMBase,
           );
           if (ref.bits < opt.bits) opt = ref;
           const runnerUp = scoutWon ? origOpt : bestAlt;
-          if (runnerUp.bits <= Math.floor(opt.bits * 1.0005)) {
+          if (numBasins >= 3 && runnerUp.bits <= Math.floor(opt.bits * 1.00015)) {
             const ref2 = optimizeChunkWithSeed(
               raw,
               bStart,
               bEnd,
               runnerUp.litFreqs,
               runnerUp.distFreqs,
-              Math.min(3, refIters),
+              Math.min(2, refIters),
               0,
               opts.fullSublenLimit,
               false,
               rmqLast,
               rleModel,
+              chunkMBase,
             );
             if (ref2.bits < opt.bits) opt = ref2;
           }
@@ -2022,9 +2042,11 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
           let curB = fb.bStart;
           while (curB < fb.bEnd) {
             const subEnd = Math.min(fb.bEnd, curB + effChunkCap);
-            const needReset = prevEnd !== curB;
-            wasmEngine.findChunkMatches(n, opts.bpp, curB, subEnd, reBt, probeDists.length, needReset);
-            prevEnd = subEnd;
+            if (!fullMatchesCached) {
+              const needReset = prevEnd !== curB;
+              wasmEngine.findChunkMatches(n, opts.bpp, curB, subEnd, reBt, probeDists.length, needReset);
+              prevEnd = subEnd;
+            }
             const subOpt = optimizeChunkWithSeed(
               raw,
               curB,
@@ -2037,6 +2059,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
               true,
               999,
               rleModel,
+              fullMatchesCached ? curB : 0,
             );
             subSymsAll.push(subOpt.syms);
             subDistsAll.push(subOpt.dists);
@@ -2080,9 +2103,11 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
             reOptBits += fb.bits;
           }
         } else {
-          const needReset = prevEnd !== fb.bStart;
-          wasmEngine.findChunkMatches(n, opts.bpp, fb.bStart, fb.bEnd, reBt, probeDists.length, needReset);
-          prevEnd = fb.bEnd;
+          if (!fullMatchesCached) {
+            const needReset = prevEnd !== fb.bStart;
+            wasmEngine.findChunkMatches(n, opts.bpp, fb.bStart, fb.bEnd, reBt, probeDists.length, needReset);
+            prevEnd = fb.bEnd;
+          }
           const reOpt = optimizeChunkWithSeed(
             raw,
             fb.bStart,
@@ -2095,6 +2120,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
             false,
             999,
             rleModel,
+            fullMatchesCached ? fb.bStart : 0,
           );
           if (reOpt.bits < fb.bits) {
             reOptBlocks.push({ bStart: fb.bStart, bEnd: fb.bEnd, ...reOpt });
