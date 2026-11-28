@@ -404,7 +404,7 @@ function buildNLogN(maxN: number): Float64Array {
   return t;
 }
 
-function precomputeRawMatrices(
+export function precomputeRawMatrices(
   samples: Uint8Array,
   width: number,
   height: number,
@@ -495,7 +495,7 @@ const STRIP_ZLIB_OPTS = { level: 3, memLevel: 8 };
  * Beam-search contextual strip-level zlib filter selector with optional bidirectional
  * coordinate refinement and exact 1-row boundary snapping.
  */
-function viterbiStrip(
+export function viterbiStrip(
   mats: Uint8Array[],
   height: number,
   rowLen: number,
@@ -509,6 +509,7 @@ function viterbiStrip(
   strategy = constants.Z_DEFAULT_STRATEGY,
   bandFlip = false,
   memLevel = 6,
+  allowAvg = false,
 ): Uint8Array {
   const numS = Math.ceil(height / stripRows);
   const zOpts = { level, memLevel, strategy };
@@ -572,7 +573,7 @@ function viterbiStrip(
         }
       } else {
         for (let t = 0; t < 5; t++) {
-          if (t === 3 && stripRows >= 2) continue;
+          if (t === 3 && (mats[3].length === 0 || (!allowAvg && stripRows >= 2))) continue;
           let rawLen = cachedLens[t];
           if (rawLen < 0) {
             rawLen = deflateSync(
@@ -922,7 +923,7 @@ function scoreGlobalLzBits(litF: Int32Array, distF: Int32Array, litC: Uint32Arra
  * Refine local row bands [step, ctxBefore, ctxAfter, marginBits] using WASM
  * incremental 32KB-window Row-LZ77 + fast Huffman block bit scoring.
  */
-function lzRowRefine(
+export function lzRowRefine(
   mats: Uint8Array[],
   baseRaw: Uint8Array,
   height: number,
@@ -1115,7 +1116,16 @@ function generateVariants(
     if (baseEstBytes > 300000) {
       out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 4, 1, 4, false), isStrip: true });
     } else if (baseEstBytes > 120000) {
-      const vs3 = viterbiStrip(mats, height, rowLen, 3, 5, true, 5, 3, 4, false, constants.Z_FILTERED, false, 5);
+      if (mats[3].length === 0) {
+        const dst3 = new Uint8Array(height * rowLen);
+        for (let y = 0; y < height; y++) {
+          const at = y * rowLen;
+          dst3[at] = 3;
+          filterRowFast(3, samples, y * stride, y === 0 ? null : samples, (y - 1) * stride, stride, bpp, dst3, at + 1);
+        }
+        mats[3] = dst3;
+      }
+      const vs3 = viterbiStrip(mats, height, rowLen, 3, 5, true, 5, 3, 4, false, constants.Z_FILTERED, false, 5, true);
       out.push({ name: 'vs3p5F', raw: vs3, isStrip: true });
       const vs3Dup = applyExactDupUpNz(vs3, samples, height, stride);
       if (vs3Dup !== null) out.push({ name: 'vs3p5Fd', raw: vs3Dup, isStrip: true });
@@ -1229,7 +1239,7 @@ export function screenCandidates(
       seenHash.add(sig);
 
       const usedScreen = v.isStrip || v.name === 'exactUp' || v.name === 'exactUp2';
-      const screen9 = v.name === 'vs16p12' || (v.name === 'vs8p12' && form.bpp === 3);
+      const screen9 = v.name.startsWith('vs16p12') || (v.name === 'vs8p12' && form.bpp === 3);
       const z =
         !usedScreen && v.name === '4' && cachedZ4 !== null
           ? cachedZ4
@@ -1344,6 +1354,31 @@ export function screenCandidates(
   }
 
   pool.sort((a, b) => a.bestTotalBytes - b.bestTotalBytes);
+  // Break exact L6 ties on ct3 palette orderings using L9
+  if (
+    pool.length > 1 &&
+    pool[0].form.colourType === 3 &&
+    pool[1].form.colourType === 3 &&
+    pool[0].bestTotalBytes === pool[1].bestTotalBytes
+  ) {
+    let tieEnd = 2;
+    while (tieEnd < pool.length && pool[tieEnd].form.colourType === 3 && pool[tieEnd].bestTotalBytes === pool[0].bestTotalBytes) {
+      tieEnd++;
+    }
+    let bestIdx = 0;
+    let bestL9 = deflateSync(pool[0].raw, SCREEN9_OPTS).length + pool[0].form.chunkOverhead;
+    for (let ti = 1; ti < tieEnd; ti++) {
+      const l9 = deflateSync(pool[ti].raw, SCREEN9_OPTS).length + pool[ti].form.chunkOverhead;
+      if (l9 < bestL9) {
+        bestL9 = l9;
+        bestIdx = ti;
+      }
+    }
+    if (bestIdx > 0) {
+      const [win] = pool.splice(bestIdx, 1);
+      pool.unshift(win);
+    }
+  }
   // Count-ordered palette indices cluster small codes near 0; promote only when very close (<= 0.3%) unless ct3-tsp won
   if (pool.length > 1 && pool[0].form.colourType === 3 && pool[0].form.label !== 'ct3-count' && pool[0].form.label !== 'ct3-tsp' && pool[0].form.label !== 'ct3-resV') {
     const cntIdx = pool.findIndex((c) => c.form.label === 'ct3-count');

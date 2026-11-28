@@ -1732,7 +1732,9 @@ function optimizeChunkWithSeed(
       if (litCostU32[i] < minLitCostU32) minLitCostU32 = litCostU32[i];
     }
 
-    const useRmq = (exactOnly || (fullSublenLimit > 10 && iter >= iterations - rmqLastIters)) ? 1 : 0;
+    const useRmq = (exactOnly || (fullSublenLimit > 10 && iter >= iterations - rmqLastIters))
+      ? 1
+      : (!exactOnly && rmqLastIters === 2 ? 2 : 0);
     const dpRes = wasmEngine.optimizeDP(
       bStart,
       B,
@@ -1807,8 +1809,8 @@ function optimizeChunkWithSeed(
       (iter >= 5 && iter < iterations - 2 && Math.abs(actualBits - prevIterBits) <= 8 && Math.abs(cnt - prevIterCnt) <= 2)
     ) {
       stableRounds++;
-      if (stableRounds >= 2 && iter >= 3 && iter < iterations - 2) {
-        iter = Math.max(iter, iterations - 3);
+      if (stableRounds >= 2 && iter >= 2 && iter < iterations - 3) {
+        iter = iterations - 3;
       } else if (stableRounds >= 2 && iter >= iterations - 2 && actualBits === prevIterBits) {
         break;
       }
@@ -1942,13 +1944,20 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
   if (opts.rowLen > 0 && opts.bpp > 0) {
     const rawProbes = [
       opts.bpp,
+      opts.bpp * 2,
       opts.rowLen - opts.bpp,
       opts.rowLen,
       opts.rowLen + opts.bpp,
       opts.rowLen * 2,
       opts.rowLen * 3,
       opts.rowLen * 4,
+      opts.rowLen * 5,
       opts.rowLen * 6,
+      opts.rowLen * 8,
+      opts.rowLen * 11,
+      opts.rowLen * 12,
+      opts.rowLen * 15,
+      opts.rowLen * 16,
     ];
     for (let i = 0; i < rawProbes.length; i++) {
       const d = rawProbes[i];
@@ -2075,7 +2084,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
           );
           if (ref.bits < opt.bits) opt = ref;
           const runnerUp = scoutWon ? origOpt : bestAlt;
-          if (runnerUp.bits <= Math.floor(opt.bits * 1.0005)) {
+          if (n <= 2000000 && runnerUp.bits <= Math.floor(opt.bits * 1.0005)) {
             const ref2 = optimizeChunkWithSeed(
               raw,
               bStart,
@@ -2167,7 +2176,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       if (botEval.tot < chosen.tot) chosen = botEval;
     }
     if (opts.bottomUpSplit !== false && totalOptSyms >= 4096) {
-      const unionSplits = findBlockSplitsUnionDP(allSyms, allDists, totalOptSyms, [topSplits, botSplits, reProbes], opts.fineSplit ? 34 : 28);
+      const unionSplits = findBlockSplitsUnionDP(allSyms, allDists, totalOptSyms, [topSplits, botSplits, reProbes], opts.fineSplit ? 48 : 28);
       const unionEval = evalSplitsExact(unionSplits);
       if (unionEval.tot < chosen.tot) chosen = unionEval;
     }

@@ -138,8 +138,8 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
         fullSublenLimit = 258;
         dualSeed = false;
         basins = 3;
-        reDpIters = 0;
-        bottomUpSplit = false;
+        reDpIters = 2;
+        bottomUpSplit = true;
         rmqLastIters = 999;
         chunkCap = 2097152;
         fineSplit = true;
@@ -149,13 +149,13 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     } else {
       const midAlpha = cand.bestTotalBytes > 80000;
       iterations = midAlpha ? 6 : 7;
-      btDepth = midAlpha ? 256 : 192;
+      btDepth = 256;
       maxBlocks = 36;
       fullSublenLimit = 258;
       dualSeed = false;
-      basins = midAlpha || cand.bestTotalBytes >= 55000 ? 3 : 1;
-      reDpIters = midAlpha ? 1 : 0;
-      bottomUpSplit = cand.bestTotalBytes < 55000;
+      basins = 3;
+      reDpIters = midAlpha ? 1 : 2;
+      bottomUpSplit = !midAlpha;
       rmqLastIters = midAlpha ? 3 : 999;
       chunkCap = midAlpha ? 524288 : 2097152;
       fineSplit = true;
