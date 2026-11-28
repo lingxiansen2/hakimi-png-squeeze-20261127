@@ -637,6 +637,159 @@ export function fastDynamicBlockBits(litFreqs: Int32Array, distFreqs: Int32Array
   return dyn < fix ? dyn : fix;
 }
 
+function polishDynamicTrees(
+  litFreqs: Int32Array,
+  distFreqs: Int32Array,
+  litLens: Uint8Array,
+  distLens: Uint8Array,
+  initHdr: ReturnType<typeof prepareDynamicHeader>,
+  initBits: number,
+): {
+  litLens: Uint8Array;
+  distLens: Uint8Array;
+  hdr: ReturnType<typeof prepareDynamicHeader>;
+  dynBits: number;
+} {
+  let bestLit = new Uint8Array(litLens);
+  let bestDist = new Uint8Array(distLens);
+  let bestHdr = initHdr;
+  let bestBits = initBits;
+
+  const tryCand = (cl: Uint8Array, cd: Uint8Array): boolean => {
+    const h = prepareDynamicHeader(cl, cd, false);
+    const b = measureBlockBits(litFreqs, distFreqs, cl, cd, h.headerBits);
+    if (b < bestBits) {
+      bestBits = b;
+      bestLit = cl;
+      bestDist = cd;
+      bestHdr = h;
+      return true;
+    }
+    return false;
+  };
+
+  const polishOne = (isLit: boolean) => {
+    const freqs = isLit ? litFreqs : distFreqs;
+    const n = isLit ? 286 : 30;
+    let activeCnt = 0;
+    for (let i = 0; i < n; i++) if (freqs[i] > 0) activeCnt++;
+    if (activeCnt < 3) return;
+
+    for (let pass = 0; pass < 3; pass++) {
+      let improved = false;
+      const base = isLit ? bestLit : bestDist;
+
+      // 1) Kraft-invariant symbol length swaps reducing data + CL-RLE header bits
+      for (let i = 0; i < n && !improved; i++) {
+        if (freqs[i] === 0) continue;
+        const li = base[i];
+        const iInRun = (i > 0 && base[i - 1] === li) || (i + 1 < n && base[i + 1] === li);
+        for (let j = i + 1; j < n; j++) {
+          if (freqs[j] === 0) continue;
+          const lj = base[j];
+          if (li === lj || Math.abs(li - lj) > 2) continue;
+          const dataDelta = (freqs[i] - freqs[j]) * (lj - li);
+          if (dataDelta > 12) continue;
+          const joinsRun =
+            (i > 0 && base[i - 1] === lj) ||
+            (i + 1 < n && base[i + 1] === lj) ||
+            (j > 0 && base[j - 1] === li) ||
+            (j + 1 < n && base[j + 1] === li);
+          if (dataDelta >= 0 && !joinsRun && iInRun) continue;
+          const cand = new Uint8Array(base);
+          cand[i] = lj;
+          cand[j] = li;
+          if (tryCand(isLit ? cand : bestLit, isLit ? bestDist : cand)) {
+            improved = true;
+            break;
+          }
+        }
+      }
+      if (improved) continue;
+
+      const byLen: number[][] = Array.from({ length: 16 }, () => []);
+      for (let i = 0; i < n; i++) {
+        if (freqs[i] > 0 && base[i] >= 1 && base[i] <= 15) byLen[base[i]].push(i);
+      }
+
+      // 2) Run-joining 1-down (L -> L+1) + 2-up (L+2 -> L+1), exact zero Kraft delta
+      for (let i = 0; i < n && !improved; i++) {
+        if (freqs[i] === 0) continue;
+        const li = base[i];
+        if (li >= 14) continue;
+        const wantUp =
+          (i > 0 && base[i - 1] === li + 1) ||
+          (i + 1 < n && base[i + 1] === li + 1);
+        if (!wantUp) continue;
+        const bucket = byLen[li + 2];
+        if (bucket.length < 2) continue;
+        let b1 = -1;
+        let b2 = -1;
+        for (let k = 0; k < bucket.length; k++) {
+          const sym = bucket[k];
+          if (b1 === -1 || freqs[sym] > freqs[b1]) {
+            b2 = b1;
+            b1 = sym;
+          } else if (b2 === -1 || freqs[sym] > freqs[b2]) {
+            b2 = sym;
+          }
+        }
+        if (b1 !== -1 && b2 !== -1 && freqs[i] - freqs[b1] - freqs[b2] <= 20) {
+          const cand = new Uint8Array(base);
+          cand[i] = li + 1;
+          cand[b1] = li + 1;
+          cand[b2] = li + 1;
+          if (tryCand(isLit ? cand : bestLit, isLit ? bestDist : cand)) improved = true;
+        }
+      }
+      if (improved) continue;
+
+      // 3) Run-joining 1-up (L -> L-1) + 2-down (L -> L+1), exact zero Kraft delta
+      for (let i = 0; i < n && !improved; i++) {
+        if (freqs[i] === 0) continue;
+        const li = base[i];
+        if (li <= 1 || li >= 15) continue;
+        const wantDown =
+          (i > 0 && base[i - 1] === li - 1) ||
+          (i + 1 < n && base[i + 1] === li - 1);
+        if (!wantDown) continue;
+        const bucket = byLen[li];
+        if (bucket.length < 3) continue;
+        let c1 = -1;
+        let c2 = -1;
+        for (let k = 0; k < bucket.length; k++) {
+          const sym = bucket[k];
+          if (sym === i) continue;
+          if (c1 === -1 || freqs[sym] < freqs[c1]) {
+            c2 = c1;
+            c1 = sym;
+          } else if (c2 === -1 || freqs[sym] < freqs[c2]) {
+            c2 = sym;
+          }
+        }
+        if (c1 !== -1 && c2 !== -1 && freqs[c1] + freqs[c2] - freqs[i] <= 20) {
+          const cand = new Uint8Array(base);
+          cand[i] = li - 1;
+          cand[c1] = li + 1;
+          cand[c2] = li + 1;
+          if (tryCand(isLit ? cand : bestLit, isLit ? bestDist : cand)) improved = true;
+        }
+      }
+      if (!improved) break;
+    }
+  };
+
+  polishOne(true);
+  polishOne(false);
+  const dpHdr = prepareDynamicHeader(bestLit, bestDist, true);
+  const dpBits = measureBlockBits(litFreqs, distFreqs, bestLit, bestDist, dpHdr.headerBits);
+  if (dpBits <= bestBits) {
+    bestHdr = dpHdr;
+    bestBits = dpBits;
+  }
+  return { litLens: bestLit, distLens: bestDist, hdr: bestHdr, dynBits: bestBits };
+}
+
 export function selectBestDynamicTrees(
   litFreqs: Int32Array,
   distFreqs: Int32Array,
@@ -673,6 +826,9 @@ export function selectBestDynamicTrees(
     }
   }
 
+  if (exhaustive) {
+    return polishDynamicTrees(litFreqs, distFreqs, bestLitLens, bestDistLens, bestHdr, bestBits);
+  }
   return { litLens: bestLitLens, distLens: bestDistLens, hdr: bestHdr, dynBits: bestBits };
 }
 
@@ -1648,8 +1804,7 @@ function optimizeChunkWithSeed(
     }
     if (
       actualBits === prevIterBits && cnt === prevIterCnt ||
-      (iter >= 5 && iter < iterations - 2 && Math.abs(actualBits - prevIterBits) <= 8 && Math.abs(cnt - prevIterCnt) <= 2) ||
-      (B > 250000 && initLitFreqs !== null && !exactOnly && iter >= 3 && actualBits >= bestBits && Math.abs(actualBits - prevIterBits) <= 8)
+      (iter >= 5 && iter < iterations - 2 && Math.abs(actualBits - prevIterBits) <= 8 && Math.abs(cnt - prevIterCnt) <= 2)
     ) {
       stableRounds++;
       if (stableRounds >= 2 && iter >= 3 && iter < iterations - 2) {
@@ -1785,7 +1940,16 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
 
   const probeDists: number[] = [];
   if (opts.rowLen > 0 && opts.bpp > 0) {
-    const rawProbes = [opts.bpp, opts.bpp * 2, opts.rowLen - opts.bpp, opts.rowLen, opts.rowLen + opts.bpp, opts.rowLen * 2, opts.rowLen * 3];
+    const rawProbes = [
+      opts.bpp,
+      opts.rowLen - opts.bpp,
+      opts.rowLen,
+      opts.rowLen + opts.bpp,
+      opts.rowLen * 2,
+      opts.rowLen * 3,
+      opts.rowLen * 4,
+      opts.rowLen * 6,
+    ];
     for (let i = 0; i < rawProbes.length; i++) {
       const d = rawProbes[i];
       if (d > 4 && d <= 32767 && !probeDists.includes(d)) probeDists.push(d);
@@ -1847,15 +2011,14 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     const isMatchHeavy = chunkLits * 12 < (sEnd - sStart);
     const numBasins = numBasinsRaw >= 3 && isMatchHeavy && bEnd - bStart < 250000 ? 1 : numBasinsRaw;
     const rmqLast = opts.rmqLastIters ?? 999;
-    const useMultiScout = numBasins >= 2 && opts.iterations >= 4;
-    const scoutIters = Math.min(n > 2000000 ? 2 : 3, opts.iterations);
+    const useMultiScout = numBasins >= 3 && opts.iterations >= 4;
     let opt = optimizeChunkWithSeed(
       raw,
       bStart,
       bEnd,
       initLitF,
       initDistF,
-      useMultiScout ? scoutIters : opts.iterations,
+      useMultiScout ? Math.min(3, opts.iterations) : opts.iterations,
       0,
       useMultiScout ? Math.min(opts.fullSublenLimit, 10) : opts.fullSublenLimit,
       false,
@@ -1865,9 +2028,10 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
     );
 
     if (numBasins >= 2 && opts.iterations >= 4) {
-      const scoutSub = Math.min(opts.fullSublenLimit, 10);
+      const scoutIters = numBasins >= 3 ? Math.min(3, opts.iterations) : Math.min(8, opts.iterations);
+      const scoutSub = numBasins >= 3 ? Math.min(opts.fullSublenLimit, 10) : opts.fullSublenLimit;
       const candSeeds: Array<[Int32Array | null, Int32Array | null, number]> =
-        numBasins >= 3 ? [] : [[null, null, 0x9e3779b9]];
+        numBasins === 3 ? [] : [[null, null, 0x9e3779b9]];
       if (numBasins >= 3 && opts.iterations >= 4) {
         if (isMatchHeavy) {
           // Match-heavy blocks (e.g. len3=0 from fastLazyParse): scout Fixed-Huffman basin so dead short symbols unlock
@@ -1886,14 +2050,14 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
       let bestAlt: ReturnType<typeof optimizeChunkWithSeed> | null = null;
       for (let si = 0; si < candSeeds.length; si++) {
         const [lf, df, seed] = candSeeds[si];
-        const sc = optimizeChunkWithSeed(raw, bStart, bEnd, lf, df, scoutIters, seed, scoutSub, false, 1, rleModel, chunkMBase);
+        const sc = optimizeChunkWithSeed(raw, bStart, bEnd, lf, df, scoutIters, seed, scoutSub, false, 999, rleModel, chunkMBase);
         if (bestAlt === null || sc.bits < bestAlt.bits) bestAlt = sc;
       }
       if (bestAlt !== null) {
         const origOpt = opt;
         const scoutWon = bestAlt.bits < opt.bits;
         if (scoutWon) opt = bestAlt;
-        if (numBasins >= 2) {
+        if (numBasins >= 3) {
           const refIters = useFine ? Math.min(opts.refItersCap ?? 8, opts.iterations) : Math.min(5, opts.iterations);
           const ref = optimizeChunkWithSeed(
             raw,
@@ -1911,14 +2075,14 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
           );
           if (ref.bits < opt.bits) opt = ref;
           const runnerUp = scoutWon ? origOpt : bestAlt;
-          if (numBasins >= 3 && runnerUp.bits <= Math.floor(opt.bits * 1.00015)) {
+          if (runnerUp.bits <= Math.floor(opt.bits * 1.0005)) {
             const ref2 = optimizeChunkWithSeed(
               raw,
               bStart,
               bEnd,
               runnerUp.litFreqs,
               runnerUp.distFreqs,
-              Math.min(2, refIters),
+              Math.min(3, refIters),
               0,
               opts.fullSublenLimit,
               false,
@@ -2075,7 +2239,7 @@ export function zopfliZlib(raw: Uint8Array, opts: ZopfliOptions): Uint8Array {
             }
             curB = subEnd;
           }
-          const { dynBits } = selectBestDynamicTrees(slf, sdf);
+          const { dynBits } = selectBestDynamicTrees(slf, sdf, false);
           const fixBits = measureFixedBlockBits(slf, sdf);
           const mBits = Math.min(dynBits, fixBits);
           if (mBits < fb.bits) {

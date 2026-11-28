@@ -1041,9 +1041,8 @@ function generateVariants(
   const rowLen = stride + 1;
   const out: Array<{ name: string; raw: Uint8Array; isStrip: boolean }> = [];
 
-  if (mode === 'channels' && (height * stride > 1200000 || baseEstBytes > 60000)) {
+  if (mode === 'channels' && height * stride > 1200000) {
     out.push({ name: '0', raw: mats[0], isStrip: false });
-    if (height * stride <= 1200000) out.push({ name: '1', raw: mats[1], isStrip: false });
     out.push({ name: '4', raw: mats[4], isStrip: false });
   } else {
     for (let f = 0; f < 5; f++) {
@@ -1099,6 +1098,9 @@ function generateVariants(
   if (rawPixels <= 1200000) {
     if (baseEstBytes > 60000) {
       out.push({ name: 'r1p2', raw: viterbiStrip(mats, height, rowLen, 1, 2, false, 4, 1, 0, false), isStrip: true });
+      if (baseEstBytes <= 85000) {
+        out.push({ name: 'vs3p5F', raw: viterbiStrip(mats, height, rowLen, 3, 5, true, 5, 3, 4, false, constants.Z_FILTERED, false, 5), isStrip: true });
+      }
     } else {
       const vs8 = viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false);
       const vs8bi = lzRowRefine(mats, vs8, height, rowLen, bpp, [[8, 3, 4, 16], [4, 3, 4, 16], [2, 3, 4, 16]]);
@@ -1113,34 +1115,30 @@ function generateVariants(
     if (baseEstBytes > 300000) {
       out.push({ name: 'vs12p20', raw: viterbiStrip(mats, height, rowLen, 12, 20, true, 4, 1, 4, false), isStrip: true });
     } else if (baseEstBytes > 120000) {
-      const vs3 = viterbiStrip(mats, height, rowLen, 3, 5, true, 4, 3, 4, false, constants.Z_FILTERED, false, 4);
+      const vs3 = viterbiStrip(mats, height, rowLen, 3, 5, true, 5, 3, 4, false, constants.Z_FILTERED, false, 5);
       out.push({ name: 'vs3p5F', raw: vs3, isStrip: true });
       const vs3Dup = applyExactDupUpNz(vs3, samples, height, stride);
       if (vs3Dup !== null) out.push({ name: 'vs3p5Fd', raw: vs3Dup, isStrip: true });
     } else {
-      const vs18 = viterbiStrip(mats, height, rowLen, 18, 36, true, 5, 2, 8, false, constants.Z_DEFAULT_STRATEGY, false, 4);
-      out.push({ name: 'vs18p36', raw: vs18, isStrip: true });
-      out.push({
-        name: 'vs18p36g',
-        raw: lzRowRefine(mats, vs18, height, rowLen, bpp, [[12, 3, 4, 24]], [0, 1, 2, 3, 4], true),
-        isStrip: true,
-      });
+      out.push({ name: 'vs8p12', raw: viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false), isStrip: true });
+      out.push({ name: 'vs16p12', raw: viterbiStrip(mats, height, rowLen, 16, 12, true, 6, 3, 4, false), isStrip: true });
     }
   } else {
     if (baseEstBytes > 300000) {
       out.push({ name: 'vs16p24', raw: viterbiStrip(mats, height, rowLen, 16, 24, true, 4, 1, 4, false), isStrip: true });
     } else if (baseEstBytes > 130000) {
-      const vs28 = viterbiStrip(mats, height, rowLen, 28, 36, true, 5, 3, 4, false, constants.Z_FILTERED);
-      out.push({ name: 'vs28p36b', raw: lzRowRefine(mats, vs28, height, rowLen, bpp, [[16, 3, 4, 16], [8, 3, 4, 16], [4, 3, 4, 16]]), isStrip: true });
+      const vs28 = viterbiStrip(mats, height, rowLen, 28, 36, true, 6, 3, 4, false, constants.Z_FILTERED);
+      out.push({ name: 'vs28p36b', raw: lzRowRefine(mats, vs28, height, rowLen, bpp, [[16, 3, 4, 24], [8, 3, 4, 24], [4, 3, 4, 24]]), isStrip: true });
     } else {
       const vs8 = viterbiStrip(mats, height, rowLen, 8, 12, true, 5, 3, 4, false);
       out.push({ name: 'vs8p12', raw: vs8, isStrip: true });
-      if (deflateSync(vs8, FAST_OPTS).length < 95000) {
-        out.push({
-          name: 'vs8p12g',
-          raw: lzRowRefine(mats, vs8, height, rowLen, bpp, [[16, 3, 4, 12], [8, 3, 4, 12]], [0, 1, 2, 3, 4], false),
-          isStrip: true,
-        });
+      if (baseEstBytes > 45000) {
+        let noneRows = 0;
+        for (let y = 0; y < height; y++) if (vs8[y * rowLen] === 0) noneRows++;
+        if (noneRows * 5 < height * 4) {
+          const vs28 = viterbiStrip(mats, height, rowLen, 28, 36, true, 6, 3, 4, false, constants.Z_FILTERED);
+          out.push({ name: 'vs28p36b', raw: lzRowRefine(mats, vs28, height, rowLen, bpp, [[16, 3, 4, 24], [8, 3, 4, 24], [4, 3, 4, 24]]), isStrip: true });
+        }
       }
     }
   }
@@ -1159,6 +1157,7 @@ export interface ScreenedCandidate {
 
 const FAST_OPTS = { level: 1, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
 const SCREEN_OPTS = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATEGY };
+const SCREEN9_OPTS = { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY };
 
 function rawDigest(raw: Uint8Array, rowLen = 0): number {
   let h = 2166136261;
@@ -1230,7 +1229,11 @@ export function screenCandidates(
       seenHash.add(sig);
 
       const usedScreen = v.isStrip || v.name === 'exactUp' || v.name === 'exactUp2';
-      const z = !usedScreen && v.name === '4' && cachedZ4 !== null ? cachedZ4 : deflateSync(v.raw, usedScreen ? SCREEN_OPTS : FAST_OPTS);
+      const screen9 = v.name === 'vs16p12' || (v.name === 'vs8p12' && form.bpp === 3);
+      const z =
+        !usedScreen && v.name === '4' && cachedZ4 !== null
+          ? cachedZ4
+          : deflateSync(v.raw, screen9 ? SCREEN9_OPTS : usedScreen ? SCREEN_OPTS : FAST_OPTS);
       formEntries.push({
         form,
         filterName: v.name,

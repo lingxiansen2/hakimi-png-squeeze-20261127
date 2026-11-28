@@ -154,6 +154,15 @@ class CodeEmit {
     this.c.push(OP.i32_load8_u, 0);
     pushUleb(this.c, offset);
   }
+  loadV128(): void {
+    this.c.push(0xfd, 0x00, 0x00, 0x00);
+  }
+  i8x16Eq(): void {
+    this.c.push(0xfd, 0x23);
+  }
+  i8x16Bitmask(): void {
+    this.c.push(0xfd, 0x64);
+  }
   load16u(offset = 0): void {
     this.c.push(OP.i32_load16_u, 1);
     pushUleb(this.c, offset);
@@ -347,7 +356,7 @@ function buildWasmModule(): WebAssembly.Module {
     const b0 = 21, b1 = 22, b2 = 23, pd = 24, cur = 25, l = 26;
     const h = 27, minPos = 28, treeMax = 29, ptr0 = 30, ptr1 = 31;
     const len0 = 32, len1 = 33, depth = 34, effDepth = 35, emitL = 36, pi = 37;
-    const b3 = 38, hcDepth = 39, h3 = 40, tmpXor = 41;
+    const b3 = 38, hcDepth = 39, h3 = 40, tmpXor = 41, bestDist = 42;
 
     const emitMatch = (lenLocal: number, distExpr: () => void) => {
       f1.get(mCount);
@@ -380,8 +389,9 @@ function buildWasmModule(): WebAssembly.Module {
 
     const extendMatch = (limitLocal: number) => {
       f1.block(() => {
-        f1.loop(() => {
-          f1.get(l); f1.i32(4); f1.op(OP.i32_add); f1.get(limitLocal); f1.op(OP.i32_gt_s); f1.brIf(1);
+        // Fast 4-byte scalar pre-check avoids SIMD128 setup on short matches
+        f1.get(l); f1.i32(4); f1.op(OP.i32_add); f1.get(limitLocal); f1.op(OP.i32_le_s);
+        f1.if_(() => {
           f1.get(rawPtr); f1.get(cur); f1.op(OP.i32_add); f1.get(l); f1.op(OP.i32_add); f1.load32u(0);
           f1.get(rawPtr); f1.get(p); f1.op(OP.i32_add); f1.get(l); f1.op(OP.i32_add); f1.load32u(0);
           f1.op(OP.i32_xor); f1.tee(tmpXor);
@@ -392,17 +402,48 @@ function buildWasmModule(): WebAssembly.Module {
             f1.br(2);
           });
           f1.get(l); f1.i32(4); f1.op(OP.i32_add); f1.set(l);
-          f1.br(0);
+          f1.block(() => {
+            f1.loop(() => {
+              f1.get(l); f1.i32(16); f1.op(OP.i32_add); f1.get(limitLocal); f1.op(OP.i32_gt_s); f1.brIf(1);
+              f1.get(rawPtr); f1.get(cur); f1.op(OP.i32_add); f1.get(l); f1.op(OP.i32_add); f1.loadV128();
+              f1.get(rawPtr); f1.get(p); f1.op(OP.i32_add); f1.get(l); f1.op(OP.i32_add); f1.loadV128();
+              f1.i8x16Eq(); f1.i8x16Bitmask(); f1.i32(0xffff); f1.op(OP.i32_xor); f1.tee(tmpXor);
+              f1.if_(() => {
+                f1.get(l);
+                f1.get(tmpXor); f1.op(OP.i32_ctz);
+                f1.op(OP.i32_add); f1.set(l);
+                f1.br(4);
+              });
+              f1.get(l); f1.i32(16); f1.op(OP.i32_add); f1.set(l);
+              f1.br(0);
+            });
+          });
+          f1.block(() => {
+            f1.loop(() => {
+              f1.get(l); f1.i32(4); f1.op(OP.i32_add); f1.get(limitLocal); f1.op(OP.i32_gt_s); f1.brIf(1);
+              f1.get(rawPtr); f1.get(cur); f1.op(OP.i32_add); f1.get(l); f1.op(OP.i32_add); f1.load32u(0);
+              f1.get(rawPtr); f1.get(p); f1.op(OP.i32_add); f1.get(l); f1.op(OP.i32_add); f1.load32u(0);
+              f1.op(OP.i32_xor); f1.tee(tmpXor);
+              f1.if_(() => {
+                f1.get(l);
+                f1.get(tmpXor); f1.op(OP.i32_ctz); f1.i32(3); f1.op(OP.i32_shr_u);
+                f1.op(OP.i32_add); f1.set(l);
+                f1.br(4);
+              });
+              f1.get(l); f1.i32(4); f1.op(OP.i32_add); f1.set(l);
+              f1.br(0);
+            });
+          });
         });
-      });
-      f1.block(() => {
-        f1.loop(() => {
-          f1.get(l); f1.get(limitLocal); f1.op(OP.i32_ge_s); f1.brIf(1);
-          rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
-          rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
-          f1.op(OP.i32_ne); f1.brIf(1);
-          f1.get(l); f1.i32(1); f1.op(OP.i32_add); f1.set(l);
-          f1.br(0);
+        f1.block(() => {
+          f1.loop(() => {
+            f1.get(l); f1.get(limitLocal); f1.op(OP.i32_ge_s); f1.brIf(1);
+            rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
+            rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
+            f1.op(OP.i32_ne); f1.brIf(1);
+            f1.get(l); f1.i32(1); f1.op(OP.i32_add); f1.set(l);
+            f1.br(0);
+          });
         });
       });
     };
@@ -776,6 +817,7 @@ function buildWasmModule(): WebAssembly.Module {
             () => { f1.get(maxLen); f1.set(bestLen); },
             () => {
               f1.i32(2); f1.set(bestLen);
+              f1.i32(32768); f1.set(bestDist);
               f1.get(rl); f1.i32(3); f1.op(OP.i32_ge_s);
               f1.if_(() => {
                 f1.get(p); f1.i32(0); f1.op(OP.i32_gt_s);
@@ -788,6 +830,7 @@ function buildWasmModule(): WebAssembly.Module {
                     f1.if_(() => { f1.get(rl); f1.set(l); }, () => { f1.get(maxLen); f1.set(l); });
                     emitMatch(l, () => f1.i32(1));
                     f1.get(l); f1.set(bestLen);
+                    f1.i32(1); f1.set(bestDist);
                   });
                 });
               });
@@ -811,6 +854,7 @@ function buildWasmModule(): WebAssembly.Module {
                       f1.get(bppLen); f1.get(bestLen); f1.op(OP.i32_gt_s);
                       f1.if_(() => {
                         f1.get(bppLen); f1.set(bestLen);
+                        f1.get(bpp); f1.set(bestDist);
                         emitMatch(bppLen, () => f1.get(bpp));
                         f1.get(bestLen); f1.get(maxLen); f1.op(OP.i32_eq); f1.brIf(4);
                       });
@@ -841,6 +885,7 @@ function buildWasmModule(): WebAssembly.Module {
                               f1.get(l); f1.get(bestLen); f1.op(OP.i32_gt_s);
                               f1.if_(() => {
                                 f1.get(l); f1.set(bestLen);
+                                f1.get(pd); f1.set(bestDist);
                                 emitMatch(l, () => f1.get(pd));
                                 f1.get(bestLen); f1.get(maxLen); f1.op(OP.i32_eq); f1.brIf(8);
                               });
@@ -884,7 +929,7 @@ function buildWasmModule(): WebAssembly.Module {
           f1.if_(() => {
             f1.get(maxDepth); f1.i32(32); f1.op(OP.i32_le_s);
             f1.if_(() => { f1.i32(2); f1.set(effDepth); }, () => {
-              f1.get(maxDepth); f1.i32(128); f1.op(OP.i32_ge_s);
+              f1.get(maxDepth); f1.i32(320); f1.op(OP.i32_ge_s);
               f1.if_(() => { f1.i32(8); f1.set(effDepth); }, () => { f1.i32(4); f1.set(effDepth); });
             });
             f1.i32(0); f1.set(hcDepth);
@@ -904,7 +949,8 @@ function buildWasmModule(): WebAssembly.Module {
                       f1.get(l); f1.get(bestLen); f1.op(OP.i32_gt_s);
                       f1.if_(() => {
                         f1.get(l); f1.set(bestLen);
-                        emitMatch(l, () => { f1.get(p); f1.get(cur); f1.op(OP.i32_sub); });
+                        f1.get(p); f1.get(cur); f1.op(OP.i32_sub); f1.tee(tmpXor); f1.set(bestDist);
+                        emitMatch(l, () => f1.get(tmpXor));
                       });
                       f1.br(4);
                     });
@@ -980,10 +1026,27 @@ function buildWasmModule(): WebAssembly.Module {
                 f1.get(emitL); f1.i32(3); f1.op(OP.i32_ge_s);
                 f1.if_(() => {
                   f1.get(emitL); f1.get(bestLen); f1.op(OP.i32_gt_s);
-                  f1.if_(() => {
-                    f1.get(emitL); f1.set(bestLen);
-                    emitMatch(emitL, () => { f1.get(p); f1.get(cur); f1.op(OP.i32_sub); });
-                  });
+                  f1.if_(
+                    () => {
+                      f1.get(emitL); f1.set(bestLen);
+                      f1.get(p); f1.get(cur); f1.op(OP.i32_sub); f1.tee(tmpXor); f1.set(bestDist);
+                      emitMatch(emitL, () => f1.get(tmpXor));
+                    },
+                    () => {
+                      f1.get(emitL); f1.get(bestLen); f1.op(OP.i32_eq);
+                      f1.get(emitL); f1.i32(4); f1.op(OP.i32_ge_s);
+                      f1.op(OP.i32_and);
+                      f1.if_(() => {
+                        f1.get(p); f1.get(cur); f1.op(OP.i32_sub); f1.tee(tmpXor);
+                        f1.get(bestDist); f1.i32(1); f1.op(OP.i32_shr_s);
+                        f1.op(OP.i32_le_s);
+                        f1.if_(() => {
+                          f1.get(tmpXor); f1.set(bestDist);
+                          emitMatch(emitL, () => f1.get(tmpXor));
+                        });
+                      });
+                    },
+                  );
                 });
 
                 f1.get(l); f1.get(treeMax); f1.op(OP.i32_eq);
@@ -1028,43 +1091,62 @@ function buildWasmModule(): WebAssembly.Module {
             });
           });
 
-          // probeDists
-          f1.get(bestLen); f1.get(maxLen); f1.op(OP.i32_lt_s);
+          // probeDists AFTER BT4 (keeps BT4 tree full depth) with AltDC equal-length closer-distance emission
+          f1.get(numProbes); f1.i32(0); f1.op(OP.i32_gt_s);
           f1.if_(() => {
-            f1.get(numProbes); f1.i32(0); f1.op(OP.i32_gt_s);
-            f1.if_(() => {
-              f1.i32(0); f1.set(pi);
-              f1.block(() => {
-                f1.loop(() => {
-                  f1.get(pi); f1.get(numProbes); f1.op(OP.i32_ge_s); f1.brIf(1);
-                  f1.get(pi); f1.i32(2); f1.op(OP.i32_shl); f1.load32(PROBE_PTR); f1.set(pd);
-                  f1.get(pd); f1.get(p); f1.op(OP.i32_gt_s); f1.brIf(1);
+            f1.i32(0); f1.set(pi);
+            f1.block(() => {
+              f1.loop(() => {
+                f1.get(pi); f1.get(numProbes); f1.op(OP.i32_ge_s); f1.brIf(1);
+                f1.get(pi); f1.i32(2); f1.op(OP.i32_shl); f1.load32(PROBE_PTR); f1.set(pd);
+                f1.get(pd); f1.get(p); f1.op(OP.i32_gt_s); f1.brIf(1);
+                f1.get(bestLen); f1.i32(4); f1.op(OP.i32_ge_s);
+                f1.get(pd); f1.get(bestDist); f1.i32(1); f1.op(OP.i32_shr_s); f1.op(OP.i32_le_s);
+                f1.op(OP.i32_and);
+                f1.tee(tmpXor);
+                f1.get(bestLen); f1.get(maxLen); f1.op(OP.i32_lt_s);
+                f1.op(OP.i32_or);
+                f1.if_(() => {
                   f1.get(p); f1.get(pd); f1.op(OP.i32_sub); f1.set(cur);
-                  rawAt(() => f1.get(cur)); f1.get(b0); f1.op(OP.i32_eq);
+                  f1.get(bestLen); f1.get(tmpXor); f1.op(OP.i32_sub); f1.set(l);
+                  rawAt(() => { f1.get(cur); f1.get(l); f1.op(OP.i32_add); });
+                  rawAt(() => { f1.get(p); f1.get(l); f1.op(OP.i32_add); });
+                  f1.op(OP.i32_eq);
                   f1.if_(() => {
-                    rawAt(() => { f1.get(cur); f1.i32(1); f1.op(OP.i32_add); }); f1.get(b1); f1.op(OP.i32_eq);
+                    rawAt(() => f1.get(cur)); f1.get(b0); f1.op(OP.i32_eq);
                     f1.if_(() => {
-                      rawAt(() => { f1.get(cur); f1.i32(2); f1.op(OP.i32_add); }); f1.get(b2); f1.op(OP.i32_eq);
+                      rawAt(() => { f1.get(cur); f1.i32(1); f1.op(OP.i32_add); }); f1.get(b1); f1.op(OP.i32_eq);
                       f1.if_(() => {
-                        rawAt(() => { f1.get(cur); f1.get(bestLen); f1.op(OP.i32_add); });
-                        rawAt(() => { f1.get(p); f1.get(bestLen); f1.op(OP.i32_add); });
-                        f1.op(OP.i32_eq);
+                        rawAt(() => { f1.get(cur); f1.i32(2); f1.op(OP.i32_add); }); f1.get(b2); f1.op(OP.i32_eq);
                         f1.if_(() => {
                           f1.i32(3); f1.set(l);
                           extendMatch(maxLen);
                           f1.get(l); f1.get(bestLen); f1.op(OP.i32_gt_s);
-                          f1.if_(() => {
-                            f1.get(l); f1.set(bestLen);
-                            emitMatch(l, () => f1.get(pd));
-                            f1.get(bestLen); f1.get(maxLen); f1.op(OP.i32_eq); f1.brIf(6);
-                          });
+                          f1.if_(
+                            () => {
+                              f1.get(l); f1.set(bestLen);
+                              f1.get(pd); f1.set(bestDist);
+                              emitMatch(l, () => f1.get(pd));
+                            },
+                            () => {
+                              f1.get(l); f1.get(bestLen); f1.op(OP.i32_eq);
+                              f1.get(l); f1.i32(4); f1.op(OP.i32_ge_s);
+                              f1.op(OP.i32_and);
+                              f1.get(pd); f1.get(bestDist); f1.i32(1); f1.op(OP.i32_shr_s); f1.op(OP.i32_le_s);
+                              f1.op(OP.i32_and);
+                              f1.if_(() => {
+                                f1.get(pd); f1.set(bestDist);
+                                emitMatch(l, () => f1.get(pd));
+                              });
+                            },
+                          );
                         });
                       });
                     });
                   });
-                  f1.get(pi); f1.i32(1); f1.op(OP.i32_add); f1.set(pi);
-                  f1.br(0);
                 });
+                f1.get(pi); f1.i32(1); f1.op(OP.i32_add); f1.set(pi);
+                f1.br(0);
               });
             });
           });
@@ -1439,6 +1521,21 @@ function buildWasmModule(): WebAssembly.Module {
                 });
                 f3.get(m); f3.i32(1); f3.op(OP.i32_shl); f3.load16u(MDIST_PTR); f3.set(d);
                 distCostExpr(() => f3.get(d)); f3.set(dc);
+
+                // AltDC: evaluate equal-length or shorter closer-distance match when lMax <= prevL
+                f3.get(lMax); f3.get(prevL); f3.op(OP.i32_le_s);
+                f3.if_(() => {
+                  f3.get(dc);
+                  f3.get(lMax); f3.i32(2); f3.op(OP.i32_shl); f3.load32(LEN_COST_PTR); f3.op(OP.i32_add);
+                  f3.get(rel); f3.get(lMax); f3.op(OP.i32_add); f3.i32(2); f3.op(OP.i32_shl); f3.load32(DP_COST_PTR);
+                  f3.op(OP.i32_add); f3.set(c);
+                  f3.get(c); f3.get(bestC); f3.op(OP.i32_lt_u);
+                  f3.if_(() => {
+                    f3.get(c); f3.set(bestC);
+                    f3.get(lMax); f3.set(bestL);
+                    f3.get(d); f3.set(bestD);
+                  });
+                });
 
                 // Lengths 3..10 directly via dpCost[rel + l]
                 f3.block(() => {
@@ -1990,7 +2087,7 @@ function buildWasmModule(): WebAssembly.Module {
 
   const bodies = [
     encodeBody(f0, [[1, VAL_I32]]),
-    encodeBody(f1, [[32, VAL_I32]]),
+    encodeBody(f1, [[33, VAL_I32]]),
     encodeBody(f2, [[4, VAL_I32]]),
     encodeBody(f3, [[38, VAL_I32], [2, VAL_I64]]),
     encodeBody(f4, [[1, VAL_I32]]),

@@ -53,31 +53,7 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
     let fineSplit = false;
     let rleModel = false;
     let refItersCap = 8;
-    if (rawLen <= 1000000) {
-      const denseSmall = !isCt3 && cand.bestTotalBytes > 60000;
-      const isS36 = cand.filterName === 'vs36p72' || cand.filterName.startsWith('vs8p12bi');
-      const richCt3 = isCt3 && cand.bestTotalBytes > 15000;
-      iterations = isCt3 ? (richCt3 ? 12 : 16) : (denseSmall ? 7 : (isS36 ? 10 : 10));
-      btDepth = isCt3 ? (richCt3 ? 384 : 512) : (denseSmall ? 112 : (isS36 ? 256 : 128));
-      maxBlocks = isCt3 ? (richCt3 ? 12 : 24) : (isS36 ? 24 : 16);
-      fullSublenLimit = 258;
-      dualSeed = denseSmall;
-      basins = isCt3 ? (richCt3 ? 1 : 3) : (denseSmall ? 2 : 1);
-      reDpIters = isCt3 ? (richCt3 ? 4 : 6) : (denseSmall ? 1 : (isS36 ? 1 : 0));
-      bottomUpSplit = false;
-      rmqLastIters = isCt3 && !richCt3 ? 1 : (denseSmall ? 2 : (isS36 ? 4 : (richCt3 ? 4 : 999)));
-      refItersCap = denseSmall ? 4 : 8;
-      rleModel = (isCt3 && cand.filterName === 'exactUp2') || isS36;
-      if ((!isCt3 && !denseSmall) || cand.filterName === 'exactUp2') fineSplit = true;
-    } else if (rawLen <= 2000000) {
-      iterations = 10;
-      btDepth = 96;
-      maxBlocks = 16;
-      fullSublenLimit = 128;
-      basins = 1;
-      bottomUpSplit = false;
-      rmqLastIters = 2;
-    } else if (isDense) {
+    if (isDense) {
       iterations = 7;
       btDepth = 48;
       maxBlocks = 14;
@@ -85,38 +61,106 @@ export function optimizeImage(pngBytes: Uint8Array): Uint8Array {
       basins = 1;
       bottomUpSplit = false;
       rmqLastIters = 2;
-    } else if (cand.form.bpp <= 3) {
-      const semiDense = cand.bestTotalBytes > 120000;
-      iterations = semiDense ? 6 : 7;
-      btDepth = semiDense ? 96 : 160;
-      maxBlocks = semiDense ? 14 : 16;
-      fullSublenLimit = 258;
-      basins = 3;
-      reDpIters = 0;
-      bottomUpSplit = semiDense;
-      rmqLastIters = semiDense ? 2 : 999;
-      refItersCap = 4;
-      rleModel = true;
-      if (!semiDense) {
+    } else if (isCt3) {
+      const richCt3 = cand.bestTotalBytes > 15000;
+      if (richCt3) {
+        iterations = 12;
+        btDepth = 384;
+        maxBlocks = 12;
+        fullSublenLimit = 258;
+        basins = 1;
+        reDpIters = 4;
+        bottomUpSplit = false;
+        rmqLastIters = 999;
+        fineSplit = cand.filterName === 'exactUp2';
+        rleModel = cand.filterName === 'exactUp2';
+      } else {
+        iterations = 14;
+        btDepth = 384;
+        maxBlocks = 36;
+        fullSublenLimit = 258;
+        dualSeed = true;
+        basins = 3;
+        reDpIters = 4;
+        bottomUpSplit = true;
+        rmqLastIters = 999;
         chunkCap = 2097152;
         fineSplit = true;
+        rleModel = true;
+        refItersCap = 8;
+      }
+    } else if (rawLen <= 1000000) {
+      if (cand.bestTotalBytes <= 70000) {
+        iterations = 15;
+        btDepth = 384;
+        maxBlocks = 36;
+        fullSublenLimit = 258;
+        dualSeed = true;
+        basins = 3;
+        reDpIters = 4;
+        bottomUpSplit = true;
+        rmqLastIters = 999;
+        chunkCap = 2097152;
+        fineSplit = true;
+        rleModel = true;
+        refItersCap = 7;
+      } else {
+        iterations = 9;
+        btDepth = 192;
+        maxBlocks = 16;
+        fullSublenLimit = 258;
+        dualSeed = true;
+        basins = 2;
+        reDpIters = 3;
+        bottomUpSplit = true;
+        rmqLastIters = 999;
+        chunkCap = 524288;
+        fineSplit = false;
+        rleModel = false;
+      }
+    } else if (cand.form.bpp <= 3) {
+      const semiDense = cand.bestTotalBytes > 120000;
+      if (semiDense) {
+        iterations = 10;
+        btDepth = 112;
+        maxBlocks = 14;
+        fullSublenLimit = 258;
+        basins = 3;
+        reDpIters = 3;
+        bottomUpSplit = true;
+        rmqLastIters = 3;
+        refItersCap = 5;
+        rleModel = true;
+      } else {
+        iterations = 7;
+        btDepth = 256;
+        maxBlocks = 36;
+        fullSublenLimit = 258;
+        dualSeed = false;
+        basins = 3;
+        reDpIters = 0;
+        bottomUpSplit = false;
+        rmqLastIters = 999;
+        chunkCap = 2097152;
+        fineSplit = true;
+        rleModel = true;
+        refItersCap = 7;
       }
     } else {
       const midAlpha = cand.bestTotalBytes > 80000;
       iterations = midAlpha ? 6 : 7;
-      btDepth = midAlpha ? 160 : 112;
-      maxBlocks = 32;
+      btDepth = midAlpha ? 256 : 192;
+      maxBlocks = 36;
       fullSublenLimit = 258;
+      dualSeed = false;
       basins = midAlpha || cand.bestTotalBytes >= 55000 ? 3 : 1;
-      reDpIters = 0;
-      bottomUpSplit = false;
-      rmqLastIters = 999;
+      reDpIters = midAlpha ? 1 : 0;
+      bottomUpSplit = cand.bestTotalBytes < 55000;
+      rmqLastIters = midAlpha ? 3 : 999;
+      chunkCap = midAlpha ? 524288 : 2097152;
       fineSplit = true;
-      refItersCap = 3;
-      if (!midAlpha) {
-        chunkCap = 2097152;
-        rleModel = true;
-      }
+      rleModel = !midAlpha;
+      refItersCap = 6;
     }
 
     const zop = zopfliZlib(cand.raw, {
